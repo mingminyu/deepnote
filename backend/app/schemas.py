@@ -1,6 +1,6 @@
 """Request / response schemas."""
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -70,3 +70,54 @@ class DataSourceUpdate(DataSourceCreate):
 
 class DataSourceActiveUpdate(BaseModel):
     is_active: bool
+
+
+class DataSourceShareUpdate(BaseModel):
+    user_ids: list[int] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# Analysis workspace (folders / notebooks / versions / execution)
+# --------------------------------------------------------------------------- #
+class AnalysisDirCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    parent_id: int = 0
+
+
+class AnalysisDirUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    parent_id: int = 0
+    sort_order: Optional[int] = None
+
+
+class AnalysisNotebookCreate(BaseModel):
+    dir_id: int = 0
+    name: str = Field(min_length=1, max_length=100)
+
+
+class AnalysisNotebookSave(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    kernel: str = ""
+    cells: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AnalysisNotebookMove(BaseModel):
+    dir_id: int = 0
+    sort_order: Optional[int] = None
+
+
+class AnalysisVersionCreate(BaseModel):
+    label: str = ""
+
+
+class PythonExecRequest(BaseModel):
+    notebook_id: int
+    kernel: str = ""
+    code: str
+
+
+class SqlExecRequest(BaseModel):
+    data_source_id: int
+    sql: str
+    explain: bool = True
+    max_retries: int = 3

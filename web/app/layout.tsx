@@ -4,8 +4,8 @@ import { SessionProvider } from "@/lib/auth";
 import { Toaster } from "@/components/ui/sonner";
 
 export const metadata: Metadata = {
-  title: "Deepnote · 数据分析与建模工作台",
-  description: "个人数据分析与数据建模工作台",
+  title: "Deepnote · 数据分析工作台",
+  description: "个人 Notebook 式数据分析工作台",
 };
 
 export default function RootLayout({

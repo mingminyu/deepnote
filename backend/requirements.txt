@@ -2,5 +2,6 @@ fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30,<1.0
 pydantic>=2.7,<3.0
 cryptography>=42,<50
+impyla>=0.18,<1.0
 # Optional: FastAPI TestClient for local API tests
 httpx2>=2.18

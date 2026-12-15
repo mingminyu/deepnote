@@ -7,7 +7,8 @@
       "children": [
         { "key": "workspace.overview", "title": "概览", "path": "/" },
         { "key": "workspace.notebooks", "title": "笔记本", "path": "/workspace/notebooks/" },
-        { "key": "workspace.datasets", "title": "数据集", "path": "/workspace/datasets/" }
+        { "key": "workspace.datasets", "title": "数据集", "path": "/workspace/datasets/" },
+        { "key": "workspace.analysis", "title": "数据分析", "path": "/workspace/analysis/" }
       ]
     },
     {
@@ -16,24 +17,6 @@
       "icon": "Database",
       "children": [
         { "key": "dataSources.connections", "title": "连接管理", "path": "/datasources/connections/" }
-      ]
-    },
-    {
-      "key": "analysis",
-      "title": "数据分析",
-      "icon": "ChartNoAxesCombined",
-      "children": [
-        { "key": "analysis.sql", "title": "SQL 查询", "path": "/analysis/sql/" },
-        { "key": "analysis.charts", "title": "可视化", "path": "/analysis/charts/" }
-      ]
-    },
-    {
-      "key": "modeling",
-      "title": "数据建模",
-      "icon": "BrainCircuit",
-      "children": [
-        { "key": "modeling.experiments", "title": "实验管理", "path": "/modeling/experiments/" },
-        { "key": "modeling.models", "title": "模型库", "path": "/modeling/models/" }
       ]
     },
     {
@@ -67,7 +50,8 @@
         { "key": "create", "title": "新增连接" },
         { "key": "edit", "title": "编辑连接" },
         { "key": "delete", "title": "删除连接" },
-        { "key": "view-password", "title": "查看连接密码" }
+        { "key": "view-password", "title": "查看连接密码" },
+        { "key": "share", "title": "授权他人使用" }
       ]
     },
     {
@@ -91,9 +75,12 @@
       "menu:dataSources",
       "menu:dataSources.connections",
       "action:dataSources:view",
-      "menu:analysis",
-      "menu:analysis.sql",
-      "menu:analysis.charts"
+      "action:dataSources:create",
+      "action:dataSources:edit",
+      "action:dataSources:delete",
+      "action:dataSources:view-password",
+      "action:dataSources:share",
+      "menu:workspace.analysis"
     ]
   }
 }

@@ -9,12 +9,14 @@ import {
   Pencil,
   Plus,
   Search,
+  Share2,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { DataSourceDialog } from "@/components/data-source-dialog";
 import { DataSourceIcon } from "@/components/data-source-icon";
+import { DataSourceShareDialog } from "@/components/data-source-share-dialog";
 import { DataSourceTypeSelect } from "@/components/data-source-type-select";
 import { NoAccess } from "@/components/permission-gate";
 import { Badge } from "@/components/ui/badge";
@@ -56,6 +58,7 @@ export function DataSourcesManager() {
   const canEdit = can("action:dataSources:edit");
   const canDelete = can("action:dataSources:delete");
   const canViewPassword = can("action:dataSources:view-password");
+  const canShare = can("action:dataSources:share");
 
   const [rows, setRows] = React.useState<DataSourceRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -71,6 +74,7 @@ export function DataSourcesManager() {
   const [deleteTarget, setDeleteTarget] = React.useState<DataSourceRow | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const [togglingId, setTogglingId] = React.useState<number | null>(null);
+  const [shareTarget, setShareTarget] = React.useState<DataSourceRow | null>(null);
 
   const reload = React.useCallback(() => setReloadKey((value) => value + 1), []);
 
@@ -182,7 +186,7 @@ export function DataSourcesManager() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">数据源</h1>
           <p className="text-sm text-muted-foreground">
-            集中管理 Impala / Hive 数据库连接，供任务跑批与 Notebook SQL 单元选择
+            管理自己的数据库连接，可授权其他用户使用；供任务跑批与 Notebook SQL 单元选择
           </p>
         </div>
         {canCreate ? (
@@ -217,6 +221,7 @@ export function DataSourcesManager() {
             <TableRow className="hover:bg-transparent">
               <TableHead className="whitespace-nowrap">连接</TableHead>
               <TableHead className="whitespace-nowrap">类型</TableHead>
+              <TableHead className="whitespace-nowrap">归属</TableHead>
               <TableHead className="whitespace-nowrap">状态</TableHead>
               <TableHead className="whitespace-nowrap">HOST / 端口</TableHead>
               <TableHead className="whitespace-nowrap">用户名</TableHead>
@@ -228,13 +233,13 @@ export function DataSourcesManager() {
           <TableBody>
             {loading ? (
               <TableRow>
-                <TableCell colSpan={8} className="h-40 text-center">
+                <TableCell colSpan={9} className="h-40 text-center">
                   <Loader2 className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
                 </TableCell>
               </TableRow>
             ) : rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={8} className="h-40 text-center text-sm text-muted-foreground">
+                <TableCell colSpan={9} className="h-40 text-center text-sm text-muted-foreground">
                   暂无数据源连接
                 </TableCell>
               </TableRow>
@@ -242,28 +247,36 @@ export function DataSourcesManager() {
               rows.map((row) => {
                 const extras = Object.entries(row.extra ?? {});
                 const actions: React.ReactNode[] = [];
-                if (canEdit) {
+                if (canCreate) {
+                  actions.push(
+                    <DropdownMenuItem key="duplicate" onSelect={() => void duplicateSource(row)}>
+                      <Copy /> 复制为我的连接
+                    </DropdownMenuItem>
+                  );
+                }
+                if (row.canManage && canEdit) {
                   actions.push(
                     <DropdownMenuItem key="edit" onSelect={() => setFormSource(row)}>
                       <Pencil /> 编辑
                     </DropdownMenuItem>
                   );
                 }
-                if (canCreate) {
+                if (row.canManage && canShare) {
                   actions.push(
-                    <DropdownMenuItem key="duplicate" onSelect={() => void duplicateSource(row)}>
-                      <Copy /> 复制
+                    <DropdownMenuItem key="share" onSelect={() => setShareTarget(row)}>
+                      <Share2 /> 授权用户
+                      {row.sharedUserIds.length ? ` (${row.sharedUserIds.length})` : ""}
                     </DropdownMenuItem>
                   );
                 }
-                if (canViewPassword && row.canViewPassword) {
+                if (row.canViewPassword && canViewPassword) {
                   actions.push(
                     <DropdownMenuItem key="password" onSelect={() => void openPassword(row)}>
                       <KeyRound /> 查看密码
                     </DropdownMenuItem>
                   );
                 }
-                if (canDelete) {
+                if (row.canManage && canDelete) {
                   if (actions.length) actions.push(<DropdownMenuSeparator key="separator" />);
                   actions.push(
                     <DropdownMenuItem
@@ -301,7 +314,17 @@ export function DataSourcesManager() {
                       </Badge>
                     </TableCell>
                     <TableCell>
-                      {canEdit ? (
+                      {row.isOwner ? (
+                        <Badge variant="default" className="font-normal">我创建的</Badge>
+                      ) : (
+                        <div className="text-xs">
+                          <div className="text-foreground">{row.ownerName}</div>
+                          <div className="text-muted-foreground">共享给我</div>
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      {row.canManage && canEdit ? (
                         <div className="flex items-center gap-2">
                           <Switch
                             checked={row.isActive}
@@ -384,6 +407,15 @@ export function DataSourcesManager() {
           if (!open) setFormSource(undefined);
         }}
         dataSource={formSource ?? null}
+        onSaved={reload}
+      />
+
+      <DataSourceShareDialog
+        open={shareTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setShareTarget(null);
+        }}
+        dataSource={shareTarget}
         onSaved={reload}
       />
 

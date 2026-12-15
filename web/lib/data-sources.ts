@@ -15,6 +15,8 @@ export interface DataSourceOption {
   type: DataSourceType;
   host: string;
   port: number;
+  ownerId?: number;
+  ownerName?: string;
 }
 
 export interface DataSourceRow extends DataSourceOption {
@@ -23,9 +25,22 @@ export interface DataSourceRow extends DataSourceOption {
   extra: Record<string, string>;
   description: string;
   isActive: boolean;
+  ownerId: number;
+  ownerName: string;
+  ownerUsername: string;
+  isOwner: boolean;
+  canManage: boolean;
+  sharedUserIds: number[];
   createdAt: string;
   updatedAt: string;
   canViewPassword?: boolean;
+}
+
+export interface ShareableUser {
+  id: number;
+  username: string;
+  name: string;
+  department: string;
 }
 
 export const DATA_SOURCE_TYPE_LABELS: Record<DataSourceType, string> = {

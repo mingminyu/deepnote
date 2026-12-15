@@ -18,6 +18,7 @@ from .schemas import (
     DataSourceActiveUpdate,
     DataSourceCreate,
     DataSourceEntry,
+    DataSourceShareUpdate,
     DataSourceUpdate,
     LoginRequest,
     PermissionOverrides,
@@ -330,6 +331,24 @@ def delete_user(
             raise HTTPException(status_code=400, detail="不能删除当前登录账号")
         if target["role_code"] == "admin" and count_active_admins(conn) <= 1:
             raise HTTPException(status_code=400, detail="至少需要保留一名启用的管理员")
+        # Keep the user's connections reachable by transferring them to the
+        # admin performing the deletion. Names are unique per owner, so rename
+        # any collisions with the admin's existing connections before moving.
+        owned = conn.execute(
+            "SELECT id, name FROM data_sources WHERE owner_id = ?", (user_id,)
+        ).fetchall()
+        for item in owned:
+            final_name = item["name"]
+            if conn.execute(
+                "SELECT 1 FROM data_sources WHERE owner_id = ? AND name = ? AND id != ?",
+                (user["id"], final_name, item["id"]),
+            ).fetchone():
+                final_name = next_copy_name(conn, final_name, user["id"])
+            conn.execute(
+                "UPDATE data_sources SET name = ?, owner_id = ? WHERE id = ?",
+                (final_name, user["id"], item["id"]),
+            )
+        conn.execute("DELETE FROM data_source_shares WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
 
@@ -510,8 +529,60 @@ def delete_role(
 
 
 # --------------------------------------------------------------------------- #
-# Data sources (Impala / Hive connections)
+# Data sources (Doris / Hive / Impala / MySQL / Redis connections)
 # --------------------------------------------------------------------------- #
+DATA_SOURCE_SELECT = (
+    "SELECT ds.*, owner.username AS owner_username, owner.name AS owner_name "
+    "FROM data_sources ds LEFT JOIN users owner ON owner.id = ds.owner_id "
+)
+
+
+def is_admin(user: dict[str, Any]) -> bool:
+    return user["role_code"] == "admin"
+
+
+def shared_user_ids(conn, data_source_id: int) -> list[int]:
+    return [
+        row["user_id"]
+        for row in conn.execute(
+            "SELECT user_id FROM data_source_shares WHERE data_source_id = ? ORDER BY user_id",
+            (data_source_id,),
+        )
+    ]
+
+
+def data_source_visible(
+    conn, user: dict[str, Any], row: Any
+) -> bool:
+    """Owners and admins see everything; others only explicitly shared rows."""
+    if is_admin(user) or row["owner_id"] == user["id"]:
+        return True
+    return conn.execute(
+        "SELECT 1 FROM data_source_shares WHERE data_source_id = ? AND user_id = ?",
+        (row["id"], user["id"]),
+    ).fetchone() is not None
+
+
+def can_manage_data_source(
+    conn, user: dict[str, Any], row: Any
+) -> bool:
+    """Only owners (and admins) may edit / delete / view password / re-share."""
+    if is_admin(user) or row["owner_id"] == user["id"]:
+        return True
+    return False
+
+
+def load_visible_data_source(
+    conn, user: dict[str, Any], data_source_id: int
+) -> Any:
+    row = conn.execute(
+        DATA_SOURCE_SELECT + "WHERE ds.id = ?", (data_source_id,)
+    ).fetchone()
+    if row is None or not data_source_visible(conn, user, row):
+        raise HTTPException(status_code=404, detail="数据源不存在")
+    return row
+
+
 def extra_to_json(entries: list[DataSourceEntry]) -> str:
     """Collapse the key/value rows submitted by the form into a JSON object."""
     extra: dict[str, str] = {}
@@ -522,13 +593,15 @@ def extra_to_json(entries: list[DataSourceEntry]) -> str:
     return json.dumps(extra, ensure_ascii=False)
 
 
-def public_data_source(row: Any, can_view_password: bool = False) -> dict[str, Any]:
+def public_data_source(row: Any, conn, user: dict[str, Any]) -> dict[str, Any]:
     try:
         extra = json.loads(row["extra"] or "{}")
         if not isinstance(extra, dict):
             extra = {}
     except (json.JSONDecodeError, TypeError):
         extra = {}
+    owner_id = row["owner_id"]
+    can_manage = can_manage_data_source(conn, user, row)
     return {
         "id": row["id"],
         "name": row["name"],
@@ -541,10 +614,38 @@ def public_data_source(row: Any, can_view_password: bool = False) -> dict[str, A
         "extra": extra,
         "description": row["description"],
         "isActive": bool(row["is_active"]),
+        "ownerId": owner_id,
+        "ownerName": row["owner_name"] or "—",
+        "ownerUsername": row["owner_username"] or "",
+        "isOwner": owner_id == user["id"],
+        "canManage": can_manage,
+        "sharedUserIds": shared_user_ids(conn, row["id"]) if can_manage else [],
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
-        "canViewPassword": can_view_password,
+        # Password visibility additionally requires the action permission.
+        "canViewPassword": can_manage
+        and has_permission(conn, user, "action:dataSources:view-password"),
     }
+
+
+@router.get("/data-sources/shareable-users")
+def list_shareable_users(
+    user: dict[str, Any] = Depends(require("action:dataSources:share")),
+):
+    """Active users that can be granted use of a connection (admins excluded)."""
+    with connect() as conn:
+        rows = conn.execute(
+            USER_SELECT + "WHERE u.is_active = 1 AND r.code != 'admin' ORDER BY u.name ASC"
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "username": row["username"],
+            "name": row["name"],
+            "department": row["department"],
+        }
+        for row in rows
+    ]
 
 
 @router.get("/data-sources/options")
@@ -553,15 +654,38 @@ def list_data_source_options(
 ):
     """Lightweight list for selectors in batch tasks and Notebook SQL cells.
 
-    Disabled connections are intentionally excluded so they cannot be picked
-    as a runtime data source.
+    Only enabled connections visible to the current user (owned or shared)
+    are returned so they cannot pick someone else's private connection.
     """
+    where = ["ds.is_active = 1"]
+    params: list[Any] = []
+    if not is_admin(user):
+        where.append(
+            "(ds.owner_id = ? OR ds.id IN "
+            "(SELECT data_source_id FROM data_source_shares WHERE user_id = ?))"
+        )
+        params.extend([user["id"], user["id"]])
     with connect() as conn:
         rows = conn.execute(
-            "SELECT id, name, type, host, port FROM data_sources "
-            "WHERE is_active = 1 ORDER BY name ASC"
+            "SELECT ds.id, ds.name, ds.type, ds.host, ds.port, ds.owner_id, "
+            "owner.name AS owner_name FROM data_sources ds "
+            "LEFT JOIN users owner ON owner.id = ds.owner_id WHERE "
+            + " AND ".join(where)
+            + " ORDER BY ds.name ASC",
+            params,
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [
+        {
+            "id": row["id"],
+            "name": row["name"],
+            "type": row["type"],
+            "host": row["host"],
+            "port": row["port"],
+            "ownerId": row["owner_id"],
+            "ownerName": row["owner_name"] or "—",
+        }
+        for row in rows
+    ]
 
 
 @router.get("/data-sources")
@@ -572,22 +696,29 @@ def list_data_sources(
 ):
     where = ["1 = 1"]
     params: list[Any] = []
+    if not is_admin(user):
+        where.append(
+            "(ds.owner_id = ? OR ds.id IN "
+            "(SELECT data_source_id FROM data_source_shares WHERE user_id = ?))"
+        )
+        params.extend([user["id"], user["id"]])
     if search.strip():
         term = f"%{search.strip()}%"
-        where.append("(name LIKE ? OR host LIKE ? OR username LIKE ? OR description LIKE ?)")
+        where.append(
+            "(ds.name LIKE ? OR ds.host LIKE ? OR ds.username LIKE ? OR ds.description LIKE ?)"
+        )
         params.extend([term, term, term, term])
     if type_filter in ("doris", "hive", "impala", "mysql", "redis"):
-        where.append("type = ?")
+        where.append("ds.type = ?")
         params.append(type_filter)
     with connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM data_sources WHERE "
+            DATA_SOURCE_SELECT + "WHERE "
             + " AND ".join(where)
-            + " ORDER BY is_active DESC, updated_at DESC, id DESC",
+            + " ORDER BY ds.is_active DESC, ds.updated_at DESC, ds.id DESC",
             params,
         ).fetchall()
-        can_view_password = has_permission(conn, user, "action:dataSources:view-password")
-    return [public_data_source(row, can_view_password) for row in rows]
+        return [public_data_source(row, conn, user) for row in rows]
 
 
 @router.post("/data-sources", status_code=status.HTTP_201_CREATED)
@@ -599,13 +730,16 @@ def create_data_source(
     if not name or not host:
         raise HTTPException(status_code=400, detail="连接名称和 HOST 为必填项")
     with connect() as conn:
-        if conn.execute("SELECT 1 FROM data_sources WHERE name = ?", (name,)).fetchone():
+        if conn.execute(
+            "SELECT 1 FROM data_sources WHERE name = ? AND owner_id = ?",
+            (name, user["id"]),
+        ).fetchone():
             raise HTTPException(status_code=409, detail="连接名称已存在")
         ts = now_iso()
         cursor = conn.execute(
             "INSERT INTO data_sources (name, type, host, port, username, password_enc, "
-            "extra, description, is_active, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "extra, description, is_active, owner_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 name,
                 body.type,
@@ -616,20 +750,23 @@ def create_data_source(
                 extra_to_json(body.extra),
                 body.description.strip(),
                 1 if body.is_active else 0,
+                user["id"],
                 ts,
                 ts,
             ),
         )
-        row = conn.execute("SELECT * FROM data_sources WHERE id = ?", (cursor.lastrowid,)).fetchone()
-        can_view_password = has_permission(conn, user, "action:dataSources:view-password")
-    return public_data_source(row, can_view_password)
+        row = conn.execute(
+            DATA_SOURCE_SELECT + "WHERE ds.id = ?", (cursor.lastrowid,)
+        ).fetchone()
+        return public_data_source(row, conn, user)
 
 
-def next_copy_name(conn, name: str) -> str:
+def next_copy_name(conn, name: str, owner_id: int) -> str:
     candidate = f"{name} 副本"
     suffix = 2
     while conn.execute(
-        "SELECT 1 FROM data_sources WHERE name = ?", (candidate,)
+        "SELECT 1 FROM data_sources WHERE name = ? AND owner_id = ?",
+        (candidate, owner_id),
     ).fetchone():
         candidate = f"{name} 副本 {suffix}"
         suffix += 1
@@ -641,20 +778,20 @@ def duplicate_data_source(
     data_source_id: int,
     user: dict[str, Any] = Depends(require("action:dataSources:create")),
 ):
-    """Clone a connection, including its encrypted password and extra options."""
+    """Clone a connection into the caller's own namespace.
+
+    Shared users are allowed to duplicate a visible connection as a starting
+    point; the copy belongs to the caller, including password and extra options.
+    """
     with connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM data_sources WHERE id = ?", (data_source_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="数据源不存在")
+        row = load_visible_data_source(conn, user, data_source_id)
         ts = now_iso()
         cursor = conn.execute(
             "INSERT INTO data_sources (name, type, host, port, username, password_enc, "
-            "extra, description, is_active, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "extra, description, is_active, owner_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                next_copy_name(conn, row["name"]),
+                next_copy_name(conn, row["name"], user["id"]),
                 row["type"],
                 row["host"],
                 row["port"],
@@ -663,15 +800,15 @@ def duplicate_data_source(
                 row["extra"],
                 row["description"],
                 row["is_active"],
+                user["id"],
                 ts,
                 ts,
             ),
         )
         created = conn.execute(
-            "SELECT * FROM data_sources WHERE id = ?", (cursor.lastrowid,)
+            DATA_SOURCE_SELECT + "WHERE ds.id = ?", (cursor.lastrowid,)
         ).fetchone()
-        can_view_password = has_permission(conn, user, "action:dataSources:view-password")
-    return public_data_source(created, can_view_password)
+        return public_data_source(created, conn, user)
 
 
 @router.get("/data-sources/{data_source_id}")
@@ -680,13 +817,8 @@ def get_data_source(
     user: dict[str, Any] = Depends(require("action:dataSources:view")),
 ):
     with connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM data_sources WHERE id = ?", (data_source_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="数据源不存在")
-        can_view_password = has_permission(conn, user, "action:dataSources:view-password")
-    return public_data_source(row, can_view_password)
+        row = load_visible_data_source(conn, user, data_source_id)
+        return public_data_source(row, conn, user)
 
 
 @router.get("/data-sources/{data_source_id}/password")
@@ -695,13 +827,11 @@ def get_data_source_password(
     user: dict[str, Any] = Depends(require("action:dataSources:view-password")),
 ):
     with connect() as conn:
-        row = conn.execute(
-            "SELECT password_enc FROM data_sources WHERE id = ?", (data_source_id,)
-        ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="数据源不存在")
-    if not row["password_enc"]:
-        return {"password": ""}
+        row = load_visible_data_source(conn, user, data_source_id)
+        if not can_manage_data_source(conn, user, row):
+            raise HTTPException(status_code=403, detail="只有连接的创建者或管理员可以查看密码")
+        if not row["password_enc"]:
+            return {"password": ""}
     plain = decrypt_password(row["password_enc"])
     if plain is None:
         raise HTTPException(status_code=404, detail="该连接未存储可查看的密码")
@@ -718,13 +848,12 @@ def update_data_source(
     if not name or not host:
         raise HTTPException(status_code=400, detail="连接名称和 HOST 为必填项")
     with connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM data_sources WHERE id = ?", (data_source_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="数据源不存在")
+        row = load_visible_data_source(conn, user, data_source_id)
+        if not can_manage_data_source(conn, user, row):
+            raise HTTPException(status_code=403, detail="只有连接的创建者或管理员可以编辑")
         if conn.execute(
-            "SELECT 1 FROM data_sources WHERE name = ? AND id != ?", (name, data_source_id)
+            "SELECT 1 FROM data_sources WHERE name = ? AND owner_id = ? AND id != ?",
+            (name, row["owner_id"], data_source_id),
         ).fetchone():
             raise HTTPException(status_code=409, detail="连接名称已存在")
         # An absent or empty password keeps the previously stored secret.
@@ -750,10 +879,9 @@ def update_data_source(
             ),
         )
         updated = conn.execute(
-            "SELECT * FROM data_sources WHERE id = ?", (data_source_id,)
+            DATA_SOURCE_SELECT + "WHERE ds.id = ?", (data_source_id,)
         ).fetchone()
-        can_view_password = has_permission(conn, user, "action:dataSources:view-password")
-    return public_data_source(updated, can_view_password)
+        return public_data_source(updated, conn, user)
 
 
 @router.patch("/data-sources/{data_source_id}/active")
@@ -764,20 +892,17 @@ def set_data_source_active(
 ):
     """Enable or disable a connection without touching its other settings."""
     with connect() as conn:
-        row = conn.execute(
-            "SELECT id FROM data_sources WHERE id = ?", (data_source_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="数据源不存在")
+        row = load_visible_data_source(conn, user, data_source_id)
+        if not can_manage_data_source(conn, user, row):
+            raise HTTPException(status_code=403, detail="只有连接的创建者或管理员可以切换状态")
         conn.execute(
             "UPDATE data_sources SET is_active = ?, updated_at = ? WHERE id = ?",
             (1 if body.is_active else 0, now_iso(), data_source_id),
         )
         updated = conn.execute(
-            "SELECT * FROM data_sources WHERE id = ?", (data_source_id,)
+            DATA_SOURCE_SELECT + "WHERE ds.id = ?", (data_source_id,)
         ).fetchone()
-        can_view_password = has_permission(conn, user, "action:dataSources:view-password")
-    return public_data_source(updated, can_view_password)
+        return public_data_source(updated, conn, user)
 
 
 @router.delete("/data-sources/{data_source_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -786,9 +911,87 @@ def delete_data_source(
     user: dict[str, Any] = Depends(require("action:dataSources:delete")),
 ):
     with connect() as conn:
-        row = conn.execute(
-            "SELECT id FROM data_sources WHERE id = ?", (data_source_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="数据源不存在")
+        row = load_visible_data_source(conn, user, data_source_id)
+        if not can_manage_data_source(conn, user, row):
+            raise HTTPException(status_code=403, detail="只有连接的创建者或管理员可以删除")
+        conn.execute(
+            "DELETE FROM data_source_shares WHERE data_source_id = ?", (data_source_id,)
+        )
         conn.execute("DELETE FROM data_sources WHERE id = ?", (data_source_id,))
+
+
+@router.get("/data-sources/{data_source_id}/shares")
+def get_data_source_shares(
+    data_source_id: int,
+    user: dict[str, Any] = Depends(require("action:dataSources:share")),
+):
+    """Return the users currently authorized to use this connection."""
+    with connect() as conn:
+        row = load_visible_data_source(conn, user, data_source_id)
+        if not can_manage_data_source(conn, user, row):
+            raise HTTPException(status_code=403, detail="只有连接的创建者或管理员可以管理授权")
+        rows = conn.execute(
+            "SELECT u.id, u.username, u.name, u.department, s.created_at "
+            "FROM data_source_shares s JOIN users u ON u.id = s.user_id "
+            "WHERE s.data_source_id = ? ORDER BY u.name ASC",
+            (data_source_id,),
+        ).fetchall()
+    return [
+        {
+            "id": item["id"],
+            "username": item["username"],
+            "name": item["name"],
+            "department": item["department"],
+            "createdAt": item["created_at"],
+        }
+        for item in rows
+    ]
+
+
+@router.put("/data-sources/{data_source_id}/shares")
+def set_data_source_shares(
+    data_source_id: int,
+    body: DataSourceShareUpdate,
+    user: dict[str, Any] = Depends(require("action:dataSources:share")),
+):
+    """Replace the authorized-user set for a connection (owner / admin only)."""
+    with connect() as conn:
+        row = load_visible_data_source(conn, user, data_source_id)
+        if not can_manage_data_source(conn, user, row):
+            raise HTTPException(status_code=403, detail="只有连接的创建者或管理员可以管理授权")
+        requested = sorted(set(body.user_ids))
+        if requested:
+            placeholders = ",".join("?" for _ in requested)
+            found = {
+                item["id"]
+                for item in conn.execute(
+                    f"SELECT id FROM users WHERE is_active = 1 AND id IN ({placeholders})",
+                    requested,
+                ).fetchall()
+            }
+            invalid = [uid for uid in requested if uid not in found]
+            if invalid:
+                raise HTTPException(status_code=400, detail=f"无效的用户 ID: {invalid}")
+        # The owner always retains access implicitly; do not store a self-grant.
+        targets = [uid for uid in requested if uid != row["owner_id"]]
+        conn.execute(
+            "DELETE FROM data_source_shares WHERE data_source_id = ?", (data_source_id,)
+        )
+        ts = now_iso()
+        for uid in targets:
+            conn.execute(
+                "INSERT INTO data_source_shares (data_source_id, user_id, created_at) "
+                "VALUES (?, ?, ?)",
+                (data_source_id, uid, ts),
+            )
+        updated = conn.execute(
+            DATA_SOURCE_SELECT + "WHERE ds.id = ?", (data_source_id,)
+        ).fetchone()
+        return public_data_source(updated, conn, user)
+
+
+# Analysis workspace routes are defined in their own module; importing here
+# keeps the shared auth / data-source helpers available without duplication.
+from .notebook_api import router as analysis_router  # noqa: E402
+
+router.include_router(analysis_router)

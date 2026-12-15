@@ -57,7 +57,6 @@ export function NavMain({ items }: { items: NavItem[] }) {
   const pathname = usePathname();
   const current = normalizePath(pathname);
   const { state, setOpen } = useSidebar();
-  const [openKeys, setOpenKeys] = React.useState<Record<string, boolean>>({});
 
   // Derived once: every place below uses the same flag so collapsed rendering is
   // driven by React state instead of relying on CSS group-data selectors.
@@ -66,35 +65,41 @@ export function NavMain({ items }: { items: NavItem[] }) {
   const activeParent = items.find((item) =>
     item.children?.some((child) => child.path === current)
   );
+  const activeParentKey = activeParent?.key ?? null;
+
+  // Accordion: at most one first-level menu is open (and highlighted) at a time.
+  // Route changes always reveal that route's parent and close any other one.
+  const [openKey, setOpenKey] = React.useState<string | null>(activeParentKey);
 
   React.useEffect(() => {
-    if (activeParent) {
-      setOpenKeys((previous) => ({ ...previous, [activeParent.key]: true }));
-    }
-  }, [activeParent?.key]);
+    setOpenKey(activeParentKey);
+  }, [activeParentKey]);
 
   function toggle(item: NavItem) {
     if (!item.children?.length) return;
     if (collapsed) {
       // In icon mode, clicking a parent expands the sidebar and reveals its children.
       setOpen(true);
-      setOpenKeys((previous) => ({ ...previous, [item.key]: true }));
+      setOpenKey(item.key);
       return;
     }
-    setOpenKeys((previous) => ({ ...previous, [item.key]: !previous[item.key] }));
+    // Clicking the already-open parent collapses it; clicking another one
+    // replaces it, so there is never more than one expanded menu.
+    setOpenKey((previous) => (previous === item.key ? null : item.key));
   }
 
   return (
     <SidebarMenu>
       {items.map((item) => {
         const Icon = item.icon ? ICONS[item.icon] ?? LayoutDashboard : undefined;
-        const isActiveParent = activeParent?.key === item.key;
-        const isOpen = openKeys[item.key] ?? isActiveParent;
+        const isOpen = openKey === item.key;
+        const isActiveParent = activeParentKey === item.key;
 
         return (
           <SidebarMenuItem key={item.key}>
             <SidebarMenuButton
               type="button"
+              isActive={isOpen}
               onClick={() => toggle(item)}
               title={collapsed ? item.title : undefined}
               aria-expanded={!collapsed && item.children?.length ? isOpen : undefined}
@@ -102,7 +107,7 @@ export function NavMain({ items }: { items: NavItem[] }) {
                 // Keep a fixed square hit area in icon mode so the glyph never
                 // gets squeezed by the flex text/chevron that is no longer there.
                 collapsed && "size-9 justify-center p-0",
-                isActiveParent && "font-medium text-sidebar-foreground",
+                isOpen && "font-medium text-sidebar-foreground",
                 isActiveParent && collapsed && "text-sidebar-primary"
               )}
             >
