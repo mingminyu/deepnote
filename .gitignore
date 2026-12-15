@@ -4,8 +4,8 @@ out/
 *.tsbuildinfo
 .env
 .env.local
-server/data/
-server/.venv/
+backend/data/
+backend/.venv/
 __pycache__/
 *.pyc
 .DS_Store

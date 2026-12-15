@@ -36,6 +36,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -69,6 +70,7 @@ export function DataSourcesManager() {
   const [passwordLoading, setPasswordLoading] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<DataSourceRow | null>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const [togglingId, setTogglingId] = React.useState<number | null>(null);
 
   const reload = React.useCallback(() => setReloadKey((value) => value + 1), []);
 
@@ -114,6 +116,31 @@ export function DataSourcesManager() {
       reload();
     } catch (error) {
       toast.error(error instanceof ApiError ? error.message : "复制失败");
+    }
+  }
+
+  async function toggleActive(row: DataSourceRow, nextActive: boolean) {
+    setTogglingId(row.id);
+    try {
+      const updated = await api<DataSourceRow>(
+        `/api/data-sources/${row.id}/active`,
+        { method: "PATCH", body: JSON.stringify({ is_active: nextActive }) }
+      );
+      setRows((current) =>
+        current
+          .map((item) => (item.id === row.id ? updated : item))
+          .sort(
+            (a, b) =>
+              Number(b.isActive) - Number(a.isActive) ||
+              b.updatedAt.localeCompare(a.updatedAt) ||
+              b.id - a.id
+          )
+      );
+      toast.success(updated.isActive ? `已启用「${row.name}」` : `已禁用「${row.name}」`);
+    } catch (error) {
+      toast.error(error instanceof ApiError ? error.message : "切换启用状态失败");
+    } finally {
+      setTogglingId(null);
     }
   }
 
@@ -190,6 +217,7 @@ export function DataSourcesManager() {
             <TableRow className="hover:bg-transparent">
               <TableHead className="whitespace-nowrap">连接</TableHead>
               <TableHead className="whitespace-nowrap">类型</TableHead>
+              <TableHead className="whitespace-nowrap">状态</TableHead>
               <TableHead className="whitespace-nowrap">HOST / 端口</TableHead>
               <TableHead className="whitespace-nowrap">用户名</TableHead>
               <TableHead className="whitespace-nowrap">其他信息</TableHead>
@@ -200,13 +228,13 @@ export function DataSourcesManager() {
           <TableBody>
             {loading ? (
               <TableRow>
-                <TableCell colSpan={7} className="h-40 text-center">
+                <TableCell colSpan={8} className="h-40 text-center">
                   <Loader2 className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
                 </TableCell>
               </TableRow>
             ) : rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="h-40 text-center text-sm text-muted-foreground">
+                <TableCell colSpan={8} className="h-40 text-center text-sm text-muted-foreground">
                   暂无数据源连接
                 </TableCell>
               </TableRow>
@@ -248,7 +276,10 @@ export function DataSourcesManager() {
                   );
                 }
                 return (
-                  <TableRow key={row.id}>
+                  <TableRow
+                    key={row.id}
+                    className={row.isActive ? undefined : "opacity-60"}
+                  >
                     <TableCell>
                       <div className="flex items-center gap-3">
                         <DataSourceIcon type={row.type} />
@@ -268,6 +299,28 @@ export function DataSourcesManager() {
                       <Badge variant="secondary" className="font-normal">
                         {DATA_SOURCE_TYPE_LABELS[row.type] ?? row.type}
                       </Badge>
+                    </TableCell>
+                    <TableCell>
+                      {canEdit ? (
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            checked={row.isActive}
+                            disabled={togglingId === row.id}
+                            onCheckedChange={(checked) => void toggleActive(row, checked)}
+                            aria-label={row.isActive ? "禁用该连接" : "启用该连接"}
+                          />
+                          <span className="text-xs text-muted-foreground">
+                            {row.isActive ? "已启用" : "已禁用"}
+                          </span>
+                        </div>
+                      ) : (
+                        <Badge
+                          variant={row.isActive ? "secondary" : "outline"}
+                          className="font-normal"
+                        >
+                          {row.isActive ? "已启用" : "已禁用"}
+                        </Badge>
+                      )}
                     </TableCell>
                     <TableCell>
                       <div className="font-mono text-xs">{row.host}</div>

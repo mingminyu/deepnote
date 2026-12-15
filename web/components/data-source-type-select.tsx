@@ -11,10 +11,12 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { DATA_SOURCE_TYPE_LABELS, type DataSourceType } from "@/lib/data-sources";
+import {
+  DATA_SOURCE_TYPE_LABELS,
+  DATA_SOURCE_TYPES,
+  type DataSourceType,
+} from "@/lib/data-sources";
 import { cn } from "@/lib/utils";
-
-const TYPES: DataSourceType[] = ["impala", "hive"];
 
 export function DataSourceTypeSelect({
   value,
@@ -69,7 +71,7 @@ export function DataSourceTypeSelect({
             {value === "all" ? <Check className="size-4" /> : null}
           </DropdownMenuItem>
         ) : null}
-        {TYPES.map((type) => (
+        {DATA_SOURCE_TYPES.map((type) => (
           <DropdownMenuItem
             key={type}
             onSelect={() => onChange(type)}

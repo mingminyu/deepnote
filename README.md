@@ -12,31 +12,35 @@
 
 ## 快速启动
 
+仓库根目录分为三个部分：`web/` 是前端工程，`backend/` 是 FastAPI 服务，`shared/catalog.json` 是前后端共用的菜单与权限唯一数据源。
+
 ### 方式一：单端口运行（推荐）
 
 ```bash
+cd web
 npm install
 npm run build
-python3 -m venv server/.venv
-server/.venv/bin/pip install -r server/requirements.txt
-PYTHONPATH=server server/.venv/bin/python server/run.py
+cd ..
+python3 -m venv backend/.venv
+backend/.venv/bin/pip install -r backend/requirements.txt
+PYTHONPATH=backend backend/.venv/bin/python backend/run.py
 ```
 
-打开 <http://localhost:8000>。FastAPI 同时提供 `/api/*` 和前端静态文件。
+打开 <http://localhost:8000>。FastAPI 同时提供 `/api/*` 和 `web/out` 中的前端静态文件。
 
 ### 方式二：前后端分离开发
 
 ```bash
-# 终端 1：FastAPI
-PYTHONPATH=server server/.venv/bin/python server/run.py
+# 终端 1：FastAPI（仓库根目录执行）
+PYTHONPATH=backend backend/.venv/bin/python backend/run.py
 
-# 终端 2：Next.js（/api/* 由 next.config.mjs 代理到 8000）
-npm run dev
+# 终端 2：Next.js（web/ 目录执行，/api/* 由 next.config.mjs 代理到 8000）
+cd web && npm run dev
 ```
 
 打开 <http://localhost:3000>。
 
-如需修改密钥或数据库位置，复制 `.env.example` 为 `.env` 并按需调整。`DEEPNOTE_SECRET` 请在生产环境替换为随机字符串；改动后原有会话令牌与已加密密码将失效。
+如需修改密钥或数据库位置，参考 `backend/.env.example` 与 `web/.env.example` 设置环境变量。`DEEPNOTE_SECRET` 请在生产环境替换为随机字符串；改动后原有会话令牌与已加密密码将失效。
 
 ## 已实现功能
 
@@ -51,6 +55,7 @@ npm run dev
    - 定义 Impala / Hive 数据库连接：类型图标、HOST、端口、用户名、密码，以及逐条添加的其他 key-value 参数。
    - 密码加密存储，列表与详情接口不返回明文；仅 `action:dataSources:view-password` 可通过独立接口查看。
    - 支持搜索、类型筛选、编辑、复制（含密码与全部参数，自动生成「副本」名称）与删除；连接使用稳定 ID，供任务跑批数据源与 Notebook SQL 单元（单元格可独立覆盖、默认继承 Notebook）后续引用。
+   - 可启用 / 禁用连接：弹窗和列表均可切换，禁用连接不再出现在 `/api/data-sources/options` 中，但仍保留在管理列表。
 5. 系统管理 → 角色权限（3.6 确认的全部增强）：
    - **父子联动**：勾选一级菜单自动全选其下二级；取消一级则二级一并失效。
    - **操作级权限**：查看/新增/编辑/删除/导出/查看密码等按钮级控制，可实现「进得了页面但改不了数据」。
@@ -65,12 +70,17 @@ npm run dev
 ## 目录结构
 
 ```
-app/                  Next.js 页面（含 (dashboard) 路由组）
-components/           侧边栏、表格、弹窗、权限编辑器等
-lib/                  API 客户端、会话层、共享目录类型
-shared/catalog.json   菜单与权限唯一数据源
-server/app/           FastAPI 应用（db / auth / catalog / api / main）
-server/data/          SQLite 数据库（运行时生成）
+web/                  前端工程（Next.js 14 静态导出）
+  app/                Next.js 页面（含 (dashboard) 路由组）
+  components/         侧边栏、表格、弹窗、权限编辑器等
+  lib/                API 客户端、会话层、共享目录类型
+  out/                静态导出产物（npm run build 生成）
+backend/              FastAPI 服务
+  app/                db / auth / catalog / api / main
+  data/               SQLite 数据库（运行时生成）
+  run.py              uvicorn 启动脚本
+shared/catalog.json   菜单与权限唯一数据源（前后端共用）
+docs/                 产品功能设计文档
 ```
 
 ## 关于 Auth.js v4

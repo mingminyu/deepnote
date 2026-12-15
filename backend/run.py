@@ -1,4 +1,4 @@
-"""Run with: python3 server/run.py  (or uvicorn app.main:app from server/)."""
+"""Run with: python3 backend/run.py  (or uvicorn app.main:app from backend/)."""
 
 import os
 import sys

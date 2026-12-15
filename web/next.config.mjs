@@ -12,7 +12,7 @@ const nextConfig = {
   },
   // Keep the FastAPI backend out of the bundler's watcher.
   webpack: (config) => {
-    config.watchOptions = { ...config.watchOptions, ignored: ["**/server/**"] };
+    config.watchOptions = { ...config.watchOptions, ignored: ["**/backend/**"] };
     return config;
   },
 };

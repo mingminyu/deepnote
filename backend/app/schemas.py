@@ -53,15 +53,20 @@ class DataSourceEntry(BaseModel):
 
 class DataSourceCreate(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    type: Literal["impala", "hive"]
+    type: Literal["doris", "hive", "impala", "mysql", "redis"]
     host: str = Field(min_length=1, max_length=255)
     port: int = Field(ge=1, le=65535)
     username: str = Field(default="", max_length=128)
     password: str = Field(default="", max_length=500)
     extra: list[DataSourceEntry] = Field(default_factory=list)
     description: str = Field(default="", max_length=500)
+    is_active: bool = True
 
 
 class DataSourceUpdate(DataSourceCreate):
     # Omitted / null means "keep the stored password" when editing.
     password: Optional[str] = Field(default=None, max_length=500)
+
+
+class DataSourceActiveUpdate(BaseModel):
+    is_active: bool

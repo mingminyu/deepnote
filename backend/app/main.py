@@ -11,8 +11,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from .api import router
 from .db import init_db
 
-ROOT = Path(__file__).resolve().parents[2]
-OUT_DIR = ROOT / "out"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+OUT_DIR = PROJECT_ROOT / "web" / "out"
 
 
 @asynccontextmanager

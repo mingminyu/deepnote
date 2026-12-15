@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { DataSourceTypeSelect } from "@/components/data-source-type-select";
 import { api, ApiError } from "@/lib/api";
 import {
@@ -47,6 +48,7 @@ export function DataSourceDialog({
   const [username, setUsername] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [description, setDescription] = React.useState("");
+  const [isActive, setIsActive] = React.useState(true);
   const [kvRows, setKvRows] = React.useState<KvRow[]>([]);
   const [showPassword, setShowPassword] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -64,6 +66,7 @@ export function DataSourceDialog({
     setUsername(dataSource?.username ?? "");
     setPassword("");
     setDescription(dataSource?.description ?? "");
+    setIsActive(dataSource?.isActive ?? true);
     setKvRows(
       Object.entries(dataSource?.extra ?? {}).map(([key, value]) => ({
         rowId: nextRowId.current++,
@@ -110,6 +113,7 @@ export function DataSourceDialog({
       username: username.trim(),
       password,
       description: description.trim(),
+      is_active: isActive,
       extra: filled.map((row) => ({ key: row.key.trim(), value: row.value })),
     };
 
@@ -244,6 +248,21 @@ export function DataSourceDialog({
               onChange={(event) => setDescription(event.target.value)}
               placeholder="选填，例如：生产环境 / 只读账号"
               maxLength={500}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 rounded-lg border px-3 py-3">
+            <div className="space-y-0.5">
+              <Label htmlFor="ds-active">启用该连接</Label>
+              <p className="text-xs text-muted-foreground">
+                关闭后不会出现在任务跑批与 Notebook SQL 的数据源选项中
+              </p>
+            </div>
+            <Switch
+              id="ds-active"
+              checked={isActive}
+              onCheckedChange={setIsActive}
+              className="shrink-0"
             />
           </div>
 

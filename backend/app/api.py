@@ -15,6 +15,7 @@ from .auth import (
 from .catalog import ALL_PERMISSIONS, CATALOG, VALID_KEYS
 from .db import connect, now_iso
 from .schemas import (
+    DataSourceActiveUpdate,
     DataSourceCreate,
     DataSourceEntry,
     DataSourceUpdate,
@@ -539,6 +540,7 @@ def public_data_source(row: Any, can_view_password: bool = False) -> dict[str, A
         "hasPassword": bool(row["password_enc"]),
         "extra": extra,
         "description": row["description"],
+        "isActive": bool(row["is_active"]),
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
         "canViewPassword": can_view_password,
@@ -549,10 +551,15 @@ def public_data_source(row: Any, can_view_password: bool = False) -> dict[str, A
 def list_data_source_options(
     user: dict[str, Any] = Depends(require("action:dataSources:view")),
 ):
-    """Lightweight list for selectors in batch tasks and Notebook SQL cells."""
+    """Lightweight list for selectors in batch tasks and Notebook SQL cells.
+
+    Disabled connections are intentionally excluded so they cannot be picked
+    as a runtime data source.
+    """
     with connect() as conn:
         rows = conn.execute(
-            "SELECT id, name, type, host, port FROM data_sources ORDER BY name ASC"
+            "SELECT id, name, type, host, port FROM data_sources "
+            "WHERE is_active = 1 ORDER BY name ASC"
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -569,14 +576,14 @@ def list_data_sources(
         term = f"%{search.strip()}%"
         where.append("(name LIKE ? OR host LIKE ? OR username LIKE ? OR description LIKE ?)")
         params.extend([term, term, term, term])
-    if type_filter in ("impala", "hive"):
+    if type_filter in ("doris", "hive", "impala", "mysql", "redis"):
         where.append("type = ?")
         params.append(type_filter)
     with connect() as conn:
         rows = conn.execute(
             "SELECT * FROM data_sources WHERE "
             + " AND ".join(where)
-            + " ORDER BY updated_at DESC, id DESC",
+            + " ORDER BY is_active DESC, updated_at DESC, id DESC",
             params,
         ).fetchall()
         can_view_password = has_permission(conn, user, "action:dataSources:view-password")
@@ -597,7 +604,8 @@ def create_data_source(
         ts = now_iso()
         cursor = conn.execute(
             "INSERT INTO data_sources (name, type, host, port, username, password_enc, "
-            "extra, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "extra, description, is_active, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 name,
                 body.type,
@@ -607,6 +615,7 @@ def create_data_source(
                 encrypt_password(body.password) if body.password else "",
                 extra_to_json(body.extra),
                 body.description.strip(),
+                1 if body.is_active else 0,
                 ts,
                 ts,
             ),
@@ -642,7 +651,8 @@ def duplicate_data_source(
         ts = now_iso()
         cursor = conn.execute(
             "INSERT INTO data_sources (name, type, host, port, username, password_enc, "
-            "extra, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "extra, description, is_active, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 next_copy_name(conn, row["name"]),
                 row["type"],
@@ -652,6 +662,7 @@ def duplicate_data_source(
                 row["password_enc"],
                 row["extra"],
                 row["description"],
+                row["is_active"],
                 ts,
                 ts,
             ),
@@ -722,7 +733,8 @@ def update_data_source(
             password_enc = encrypt_password(body.password)
         conn.execute(
             "UPDATE data_sources SET name = ?, type = ?, host = ?, port = ?, username = ?, "
-            "password_enc = ?, extra = ?, description = ?, updated_at = ? WHERE id = ?",
+            "password_enc = ?, extra = ?, description = ?, is_active = ?, updated_at = ? "
+            "WHERE id = ?",
             (
                 name,
                 body.type,
@@ -732,9 +744,34 @@ def update_data_source(
                 password_enc,
                 extra_to_json(body.extra),
                 body.description.strip(),
+                1 if body.is_active else 0,
                 now_iso(),
                 data_source_id,
             ),
+        )
+        updated = conn.execute(
+            "SELECT * FROM data_sources WHERE id = ?", (data_source_id,)
+        ).fetchone()
+        can_view_password = has_permission(conn, user, "action:dataSources:view-password")
+    return public_data_source(updated, can_view_password)
+
+
+@router.patch("/data-sources/{data_source_id}/active")
+def set_data_source_active(
+    data_source_id: int,
+    body: DataSourceActiveUpdate,
+    user: dict[str, Any] = Depends(require("action:dataSources:edit")),
+):
+    """Enable or disable a connection without touching its other settings."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM data_sources WHERE id = ?", (data_source_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="数据源不存在")
+        conn.execute(
+            "UPDATE data_sources SET is_active = ?, updated_at = ? WHERE id = ?",
+            (1 if body.is_active else 0, now_iso(), data_source_id),
         )
         updated = conn.execute(
             "SELECT * FROM data_sources WHERE id = ?", (data_source_id,)
