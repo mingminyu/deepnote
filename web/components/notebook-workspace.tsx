@@ -45,6 +45,7 @@ import {
 } from "@/lib/notebooks";
 import { NotebookCell as CellView } from "@/components/notebook-cell";
 import { NotebookSidebar } from "@/components/notebook-sidebar";
+import { NotebookTabs, type OpenTab } from "@/components/notebook-tabs";
 import { useConfirm } from "@/components/confirm-dialog";
 import { DataSourceIcon } from "@/components/data-source-icon";
 
@@ -58,6 +59,20 @@ export default function NotebookWorkspace() {
   const user = session.user;
   const [tree, setTree] = React.useState<TreePayload>(DEFAULT_TREE);
   const [activeId, setActiveId] = React.useState<number | null>(null);
+  const [openTabs, setOpenTabs] = React.useState<OpenTab[]>(() => {
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = window.localStorage.getItem("deepnote.analysis.openTabs");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as OpenTab[];
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((tab) => tab && typeof tab.id === "number")
+        .map((tab) => ({ id: tab.id, pinned: Boolean(tab.pinned) }));
+    } catch {
+      return [];
+    }
+  });
   const [activeDirId, setActiveDirId] = React.useState(0);
   const [notebook, setNotebook] = React.useState<NotebookDetail | null>(null);
   const [saveStatus, setSaveStatus] = React.useState<"saved" | "dirty" | "saving">("saved");
@@ -176,17 +191,35 @@ export default function NotebookWorkspace() {
     return data;
   }, []);
 
+  // 打开的标签（含固定状态）持久化，刷新页面后恢复。
+  React.useEffect(() => {
+    window.localStorage.setItem("deepnote.analysis.openTabs", JSON.stringify(openTabs));
+  }, [openTabs]);
+
   React.useEffect(() => {
     refreshTree()
       .then((data) => {
-        setActiveId((current) =>
-          current === null && data.notebooks.length > 0 ? data.notebooks[0].id : current
-        );
+        // 清理已被删除 / 移入垃圾箱的笔记标签。
+        const validIds = new Set(data.notebooks.map((item) => item.id));
+        setOpenTabs((tabs) => tabs.filter((tab) => validIds.has(tab.id)));
+        setActiveId((current) => {
+          if (current !== null && validIds.has(current)) return current;
+          if (data.notebooks.length > 0) {
+            const first = data.notebooks[0].id;
+            setOpenTabs((tabs) =>
+              tabs.some((tab) => tab.id === first)
+                ? tabs
+                : [...tabs, { id: first, pinned: false }]
+            );
+            return first;
+          }
+          return null;
+        });
       })
       .catch((error) => toast.error(errMsg(error)));
     notebooksApi.getKernels().then(setKernels).catch(() => setKernels([]));
     notebooksApi.getSqlDataSources().then(setDataSources).catch(() => setDataSources([]));
-  }, [refreshTree]);
+  }, []);
 
   React.useEffect(() => {
     if (activeId === null) {
@@ -271,10 +304,60 @@ export default function NotebookWorkspace() {
     }
   }
 
+  // ---------------------------------------------------------------- tabs ----
+  function toggleTabPin(id: number) {
+    setOpenTabs((tabs) =>
+      tabs.map((tab) => (tab.id === id ? { ...tab, pinned: !tab.pinned } : tab))
+    );
+  }
+
+  /** 关闭一组标签；固定的标签与单个关闭都受保护，批量关闭自动跳过固定标签。 */
+  async function closeTabs(idsToClose: number[], switchIfActive = true) {
+    const closing = new Set(idsToClose);
+    const remaining = openTabs.filter(
+      (tab) => !closing.has(tab.id) || tab.pinned
+    );
+    if (remaining.length === openTabs.length) return;
+    const activeClosed = switchIfActive && activeId !== null && closing.has(activeId);
+    if (activeClosed) await flushSave();
+    setOpenTabs(remaining);
+    if (activeClosed) {
+      // 切换到关闭位置相邻的标签，优先保留顺序中的前一个。
+      const removedIndex = openTabs.findIndex((tab) => tab.id === activeId);
+      const next =
+        remaining[Math.min(removedIndex, remaining.length - 1)] ?? remaining[0];
+      setActiveId(next ? next.id : null);
+    }
+  }
+
+  function closeTab(id: number) {
+    const tab = openTabs.find((item) => item.id === id);
+    if (!tab || tab.pinned) return;
+    void closeTabs([id]);
+  }
+
+  function closeTabsLeft(id: number) {
+    const index = openTabs.findIndex((tab) => tab.id === id);
+    if (index < 0) return;
+    void closeTabs(openTabs.slice(0, index).map((tab) => tab.id));
+  }
+
+  function closeTabsRight(id: number) {
+    const index = openTabs.findIndex((tab) => tab.id === id);
+    if (index < 0) return;
+    void closeTabs(openTabs.slice(index + 1).map((tab) => tab.id));
+  }
+
+  function closeTabsOthers(id: number) {
+    void closeTabs(openTabs.filter((tab) => tab.id !== id).map((tab) => tab.id));
+  }
+
   // ---------------------------------------------------------------- tree ----
   async function selectNotebook(id: number) {
-    if (id === activeId) return;
     await flushSave();
+    setOpenTabs((tabs) =>
+      tabs.some((tab) => tab.id === id) ? tabs : [...tabs, { id, pinned: false }]
+    );
     setActiveId(id);
   }
 
@@ -350,6 +433,11 @@ export default function NotebookWorkspace() {
       if (dirId) setExpandedDirs((previous) => new Set(previous).add(dirId));
       setActiveDirId(dirId);
       await refreshTree();
+      setOpenTabs((tabs) =>
+        tabs.some((tab) => tab.id === created.id)
+          ? tabs
+          : [...tabs, { id: created.id, pinned: false }]
+      );
       setActiveId(created.id);
       toast.success("笔记已创建");
     } catch (error) {
@@ -379,6 +467,22 @@ export default function NotebookWorkspace() {
     toast.success("笔记已重命名");
   }
 
+  async function duplicateNotebookItem(item: NotebookMeta) {
+    try {
+      const copy = await notebooksApi.duplicateNotebook(item.id);
+      setOpenTabs((tabs) =>
+        tabs.some((tab) => tab.id === copy.id)
+          ? tabs
+          : [...tabs, { id: copy.id, pinned: false }]
+      );
+      await refreshTree();
+      setActiveId(copy.id);
+      toast.success(`已复制为「${copy.name}」`);
+    } catch (error) {
+      toast.error(errMsg(error));
+    }
+  }
+
   async function deleteNotebookItem(item: NotebookMeta) {
     if (
       !(await confirm({
@@ -391,7 +495,11 @@ export default function NotebookWorkspace() {
       return;
     try {
       await notebooksApi.deleteNotebook(item.id);
-      if (activeId === item.id) setActiveId(null);
+      setOpenTabs((tabs) => tabs.filter((tab) => tab.id !== item.id));
+      if (activeId === item.id) {
+        const remaining = openTabs.filter((tab) => tab.id !== item.id);
+        setActiveId(remaining.length > 0 ? remaining[remaining.length - 1].id : null);
+      }
       await refreshTree();
       toast.success("已移入垃圾箱");
     } catch (error) {
@@ -707,6 +815,14 @@ export default function NotebookWorkspace() {
     { value: "wide", label: "较宽" },
     { value: "full", label: "全宽" },
   ];
+  const tabViews = openTabs
+    .map((tab) => ({
+      ...tab,
+      name: tree.notebooks.find((item) => item.id === tab.id)?.name ?? "未知笔记",
+    }))
+    .filter((tab) => tab.name !== "未知笔记");
+  const dirtyIds =
+    saveStatus === "dirty" && activeId !== null ? new Set([activeId]) : new Set<number>();
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden bg-white">
@@ -732,6 +848,7 @@ export default function NotebookWorkspace() {
         onRenameDir={renameDir}
         onDeleteDir={deleteDir}
         onRenameNotebook={renameNotebook}
+        onDuplicateNotebook={(notebook) => void duplicateNotebookItem(notebook)}
         onDeleteNotebook={deleteNotebookItem}
         onMoveDir={moveDir}
         onMoveNotebook={moveNotebookItem}
@@ -776,6 +893,18 @@ export default function NotebookWorkspace() {
             </>
           )}
         </div>
+
+        <NotebookTabs
+          tabs={tabViews}
+          activeId={activeId}
+          dirtyIds={dirtyIds}
+          onActivate={(id) => void selectNotebook(id)}
+          onClose={closeTab}
+          onTogglePin={toggleTabPin}
+          onCloseLeft={closeTabsLeft}
+          onCloseRight={closeTabsRight}
+          onCloseOthers={closeTabsOthers}
+        />
 
         {notebook ? (
           <>

@@ -806,6 +806,48 @@ def create_analysis_notebook(
     return public_notebook(row)
 
 
+@router.post("/notebooks/{notebook_id}/duplicate", status_code=status.HTTP_201_CREATED)
+def duplicate_analysis_notebook(
+    notebook_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Duplicate a notebook (cells / kernel / width / default data source) into the same project."""
+    with connect() as conn:
+        source = _owned_notebook(conn, notebook_id, user["id"])
+        if source["dir_id"]:
+            _ensure_project_editable(conn, source["dir_id"], user["id"])
+        name = _unique_sibling_name(
+            conn,
+            "analysis_notebooks",
+            user["id"],
+            "dir_id",
+            source["dir_id"],
+            f"{source['name']}（副本）",
+        )
+        ts = now_iso()
+        cursor = conn.execute(
+            "INSERT INTO analysis_notebooks "
+            "(owner_id, dir_id, name, kernel, cells, width_mode, default_data_source_id, sort_order, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                user["id"],
+                source["dir_id"],
+                name,
+                source["kernel"],
+                source["cells"],
+                source["width_mode"] or "default",
+                source["default_data_source_id"],
+                _next_sort(conn, "analysis_notebooks", user["id"], "dir_id", source["dir_id"]),
+                ts,
+                ts,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM analysis_notebooks WHERE id = ?", (cursor.lastrowid,)
+        ).fetchone()
+    return public_notebook(row)
+
+
 @router.get("/notebooks/{notebook_id}")
 def get_analysis_notebook(
     notebook_id: int,

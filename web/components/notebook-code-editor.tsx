@@ -159,6 +159,7 @@ export default function NotebookCodeEditor({
         loading={null}
         options={{
           readOnly: !editable,
+          readOnlyMessage: { value: "归档状态下无法编辑" },
           fontSize: 13,
           lineHeight: 20,
           fontFamily:

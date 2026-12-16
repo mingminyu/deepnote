@@ -354,6 +354,7 @@ export function NotebookCell({
 }: CellProps) {
   const [editing, setEditing] = React.useState(false);
   const [commentsOpen, setCommentsOpen] = React.useState(false);
+  const [moreOpen, setMoreOpen] = React.useState(false);
   const [dragOver, setDragOver] = React.useState(false);
   const [dragging, setDragging] = React.useState(false);
   const panelRef = React.useRef<HTMLDivElement | null>(null);
@@ -395,7 +396,7 @@ export function NotebookCell({
 
   const toolbarVisible =
     "opacity-0 group-hover:opacity-100 focus-within:opacity-100" +
-    (running || dragging || commentsOpen ? " !opacity-100" : "");
+    (running || dragging || commentsOpen || moreOpen ? " !opacity-100" : "");
 
   return (
     <div
@@ -440,13 +441,15 @@ export function NotebookCell({
             ref={commentBtnRef}
             type="button"
             title={cell.comments.length > 0 ? `查看 ${cell.comments.length} 条评论` : "评论"}
-            className="relative flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-md transition-colors hover:bg-slate-50"
+            className="relative flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 shadow-sm transition-colors hover:bg-slate-50"
             onClick={() => setCommentsOpen((value) => !value)}
           >
-            <MessageSquare className="h-4 w-4" />
-            {cell.comments.length > 0 && (
-              <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-blue-500 ring-2 ring-white" />
-            )}
+            <span className="relative inline-flex">
+              <MessageSquare className="h-3.5 w-3.5" />
+              {cell.comments.length > 0 && (
+                <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-blue-500 ring-1 ring-white" />
+              )}
+            </span>
           </button>
         </div>
 
@@ -465,7 +468,11 @@ export function NotebookCell({
             disabled={running}
             onClick={onRun}
           >
-            {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+            {running ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
           </Button>
           {!locked && (
             <>
@@ -503,7 +510,7 @@ export function NotebookCell({
             </Button>
           )}
           {!locked && (
-            <DropdownMenu>
+            <DropdownMenu open={moreOpen} onOpenChange={setMoreOpen}>
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"
@@ -511,7 +518,7 @@ export function NotebookCell({
                   className="h-7 w-7 text-slate-500 hover:bg-slate-100"
                   title="更多"
                 >
-                  <MoreHorizontal className="h-4 w-4" />
+                  <MoreHorizontal className="h-3.5 w-3.5" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="text-xs">

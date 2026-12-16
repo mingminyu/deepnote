@@ -4,13 +4,15 @@ import * as React from "react";
 import {
   Archive,
   ArchiveRestore,
-  Box,
   ChevronDown,
   ChevronRight,
+  Copy,
   FileCode2,
   FilePlus2,
   Folder,
   FolderOpen,
+  FolderPlus,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -32,6 +34,14 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  duplicateNotebook,
   emptyTrash,
   errMsg,
   getTrash,
@@ -278,6 +288,7 @@ interface SidebarProps {
   onPinDir: (dir: AnalysisDir) => void;
   onUnpinDir: (dir: AnalysisDir) => void;
   onRenameNotebook: (notebook: NotebookMeta, name: string) => void;
+  onDuplicateNotebook: (notebook: NotebookMeta) => void;
   onDeleteNotebook: (notebook: NotebookMeta) => void;
   onMoveDir: (dirId: number, parentId: number) => void;
   onMoveNotebook: (notebookId: number, dirId: number) => void;
@@ -358,6 +369,7 @@ export function NotebookSidebar(props: SidebarProps) {
     onPinDir,
     onUnpinDir,
     onRenameNotebook,
+    onDuplicateNotebook,
     onDeleteNotebook,
     onMoveDir,
     onMoveNotebook,
@@ -370,6 +382,7 @@ export function NotebookSidebar(props: SidebarProps) {
   const [trashOpen, setTrashOpen] = React.useState(false);
   const [trashCount, setTrashCount] = React.useState(0);
   const [search, setSearch] = React.useState("");
+  const [archivedOpen, setArchivedOpen] = React.useState(false);
 
   const query = search.trim().toLowerCase();
   const isSearching = query.length > 0;
@@ -405,6 +418,39 @@ export function NotebookSidebar(props: SidebarProps) {
       ),
     };
   }, [dirs, notebooks, isSearching, query]);
+
+  /** 归档子树：显式归档的项目及其所有后代（含其中的笔记）。 */
+  const archivedScopes = React.useMemo(() => {
+    const roots = new Set<number>(
+      filteredDirs.filter((dir) => dir.archived).map((dir) => dir.id)
+    );
+    const ids = new Set<number>(roots);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const dir of filteredDirs) {
+        if (ids.has(dir.parentId) && !ids.has(dir.id)) {
+          ids.add(dir.id);
+          changed = true;
+        }
+      }
+    }
+    return {
+      ids,
+      rootCount: roots.size,
+      activeDirs: filteredDirs.filter((dir) => !ids.has(dir.id)),
+      activeNotebooks: filteredNotebooks.filter(
+        (note) => !ids.has(note.dirId)
+      ),
+      // 归档根可能挂在普通项目下，改写为 parentId=0 以便从归档分组顶部渲染。
+      archivedDirs: filteredDirs
+        .filter((dir) => ids.has(dir.id))
+        .map((dir) => (roots.has(dir.id) ? { ...dir, parentId: 0 } : dir)),
+      archivedNotebooks: filteredNotebooks.filter((note) =>
+        ids.has(note.dirId)
+      ),
+    };
+  }, [filteredDirs, filteredNotebooks]);
 
   React.useEffect(() => {
     getTrash()
@@ -462,8 +508,14 @@ export function NotebookSidebar(props: SidebarProps) {
     }
   }
 
-  function renderLevel(parentId: number, depth: number): React.ReactNode {
-    const childDirs = filteredDirs
+  function renderLevel(
+    parentId: number,
+    depth: number,
+    scopeDirs = filteredDirs,
+    scopeNotebooks = filteredNotebooks,
+    archivedScope = false
+  ): React.ReactNode {
+    const childDirs = scopeDirs
       .filter((dir) => dir.parentId === parentId)
       .sort(
         (a, b) =>
@@ -472,7 +524,7 @@ export function NotebookSidebar(props: SidebarProps) {
           a.sortOrder - b.sortOrder ||
           a.id - b.id
       );
-    const childNotebooks = filteredNotebooks
+    const childNotebooks = scopeNotebooks
       .filter((notebook) => notebook.dirId === parentId)
       .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
 
@@ -573,93 +625,81 @@ export function NotebookSidebar(props: SidebarProps) {
                     )}
                   </span>
                 )}
-                <span className="hidden items-center gap-0.5 group-hover:flex">
-                  {!dir.archived && (
-                    <button
-                      type="button"
-                      title="在此项目新建笔记"
-                      className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-emerald-600"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        beginCreate("note", dir.id);
-                      }}
-                    >
-                      <FilePlus2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    title={dir.pinned ? "取消置顶" : "置顶项目"}
-                    className={`rounded p-0.5 hover:bg-white ${
-                      dir.pinned
-                        ? "text-orange-500 hover:text-orange-600"
-                        : "text-slate-400 hover:text-orange-600"
-                    }`}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (dir.pinned) onUnpinDir(dir);
-                      else onPinDir(dir);
-                    }}
-                  >
-                    {dir.pinned ? (
-                      <PinOff className="h-3.5 w-3.5" />
-                    ) : (
-                      <Pin className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    title="重命名项目"
-                    className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-emerald-600"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setCreating(null);
-                      setEditing({ kind: "dir", id: dir.id });
-                    }}
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    title={dir.archived ? "解除归档" : "归档项目"}
-                    className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-amber-600"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (dir.archived) onUnarchiveDir(dir);
-                      else onArchiveDir(dir);
-                    }}
-                  >
-                    {dir.archived ? (
-                      <ArchiveRestore className="h-3.5 w-3.5" />
-                    ) : (
-                      <Archive className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    title="删除项目"
-                    className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-rose-600"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onDeleteDir(dir);
-                    }}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                <span className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        title="更多操作"
+                        className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-emerald-600"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <MoreHorizontal className="h-3.5 w-3.5" />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="text-xs">
+                      {!dir.archived && (
+                        <DropdownMenuItem
+                          onSelect={() => beginCreate("note", dir.id)}
+                        >
+                          <FilePlus2 className="h-3.5 w-3.5" /> 新建笔记
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuItem
+                        onSelect={() =>
+                          dir.pinned ? onUnpinDir(dir) : onPinDir(dir)
+                        }
+                      >
+                        {dir.pinned ? (
+                          <PinOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Pin className="h-3.5 w-3.5" />
+                        )}
+                        {dir.pinned ? "取消置顶" : "置顶项目"}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          setCreating(null);
+                          setEditing({ kind: "dir", id: dir.id });
+                        }}
+                      >
+                        <Pencil className="h-3.5 w-3.5" /> 重命名
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() =>
+                          dir.archived ? onUnarchiveDir(dir) : onArchiveDir(dir)
+                        }
+                      >
+                        {dir.archived ? (
+                          <ArchiveRestore className="h-3.5 w-3.5" />
+                        ) : (
+                          <Archive className="h-3.5 w-3.5" />
+                        )}
+                        {dir.archived ? "解除归档" : "归档项目"}
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        className="text-rose-600 focus:text-rose-600"
+                        onSelect={() => onDeleteDir(dir)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> 删除项目
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 </span>
               </div>
-              {open && renderLevel(dir.id, depth + 1)}
+              {open && renderLevel(dir.id, depth + 1, scopeDirs, scopeNotebooks, archivedScope)}
             </div>
           );
         })}
 
-        {creating?.kind === "dir" && parentId === 0 && creating.parentId === 0 && (
+        {creating?.kind === "dir" && !archivedScope && parentId === 0 && creating.parentId === 0 && (
           <div
             className="flex items-center gap-1 py-1.5 text-[13px]"
             style={{ paddingLeft: 8 + depth * 14 }}
           >
             <span className="h-4 w-4 shrink-0" />
-            <Box className="h-4 w-4 shrink-0 text-emerald-600" />
+            <FolderPlus className="h-4 w-4 shrink-0 text-emerald-600" />
             <InlineNameInput
               initialValue=""
               placeholder="项目名称"
@@ -722,36 +762,47 @@ export function NotebookSidebar(props: SidebarProps) {
                   {notebook.name}
                 </span>
               )}
-              <span className="hidden items-center gap-0.5 group-hover:flex">
-                <button
-                  type="button"
-                  title="重命名笔记"
-                  className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-emerald-600"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    setCreating(null);
-                    setEditing({ kind: "note", id: notebook.id });
-                  }}
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title="删除笔记"
-                  className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-rose-600"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onDeleteNotebook(notebook);
-                  }}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+              <span className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      title="更多操作"
+                      className="rounded p-0.5 text-slate-400 hover:bg-white hover:text-emerald-600"
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <MoreHorizontal className="h-3.5 w-3.5" />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="text-xs">
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        setCreating(null);
+                        setEditing({ kind: "note", id: notebook.id });
+                      }}
+                    >
+                      <Pencil className="h-3.5 w-3.5" /> 重命名
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onSelect={() => onDuplicateNotebook(notebook)}
+                    >
+                      <Copy className="h-3.5 w-3.5" /> 复制笔记
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      className="text-rose-600 focus:text-rose-600"
+                      onSelect={() => onDeleteNotebook(notebook)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> 删除笔记
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </span>
             </div>
           );
         })}
 
-        {creating?.kind === "note" && creating.parentId === parentId && (
+        {creating?.kind === "note" && !archivedScope && creating.parentId === parentId && (
           <div
             className="flex items-center gap-2 py-1.5 text-[13px]"
             style={{ paddingLeft: 22 + depth * 14 }}
@@ -829,7 +880,7 @@ export function NotebookSidebar(props: SidebarProps) {
             title="在根目录新建项目"
             onClick={() => beginCreate("dir", 0)}
           >
-            <Box className="h-4 w-4" />
+            <FolderPlus className="h-4 w-4" />
           </Button>
           <Button
             variant="ghost"
@@ -881,8 +932,9 @@ export function NotebookSidebar(props: SidebarProps) {
         onDragLeave={() => setDropTarget(null)}
         onDrop={(event) => handleDrop(event, 0, "root")}
       >
-        {filteredDirs.length === 0 &&
-        filteredNotebooks.length === 0 &&
+        {archivedScopes.activeDirs.length === 0 &&
+        archivedScopes.activeNotebooks.length === 0 &&
+        archivedScopes.ids.size === 0 &&
         !creating ? (
           <div className="mt-10 px-3 text-center text-xs leading-5 text-slate-400">
             {isSearching ? (
@@ -900,7 +952,42 @@ export function NotebookSidebar(props: SidebarProps) {
             )}
           </div>
         ) : (
-          renderLevel(0, 0)
+          <>
+            {renderLevel(
+              0,
+              0,
+              archivedScopes.activeDirs,
+              archivedScopes.activeNotebooks
+            )}
+            {archivedScopes.ids.size > 0 && (
+              <div className="mt-1 border-t border-slate-100 pt-1">
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-1 rounded-md px-1 py-1.5 text-[13px] text-slate-500 hover:bg-slate-50"
+                  onClick={() => setArchivedOpen((value) => !value)}
+                >
+                  {archivedOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  )}
+                  <Archive className="h-4 w-4 shrink-0 text-slate-400" />
+                  <span className="flex-1 text-left">已归档项目</span>
+                  <span className="rounded-full bg-slate-100 px-1.5 text-[11px] text-slate-500">
+                    {archivedScopes.rootCount}
+                  </span>
+                </button>
+                {archivedOpen &&
+                  renderLevel(
+                    0,
+                    0,
+                    archivedScopes.archivedDirs,
+                    archivedScopes.archivedNotebooks,
+                    true
+                  )}
+              </div>
+            )}
+          </>
         )}
       </div>
       <button

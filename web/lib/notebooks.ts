@@ -212,6 +212,10 @@ export function deleteNotebook(id: number) {
   return api<void>(`/api/notebooks/${id}`, { method: "DELETE" });
 }
 
+export function duplicateNotebook(id: number) {
+  return api<NotebookDetail>(`/api/notebooks/${id}/duplicate`, { method: "POST" });
+}
+
 export function getTrash() {
   return api<TrashPayload>("/api/notebooks/trash");
 }
