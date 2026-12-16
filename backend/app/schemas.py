@@ -99,6 +99,8 @@ class AnalysisNotebookSave(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     kernel: str = ""
     cells: list[dict[str, Any]] = Field(default_factory=list)
+    width_mode: str = "default"
+    default_data_source_id: int = 0
 
 
 class AnalysisNotebookMove(BaseModel):

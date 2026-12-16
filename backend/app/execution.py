@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -34,6 +36,11 @@ _EXEC_TIMEOUT = 90  # wall-clock guard for a single cell
 _SQL_MAX_ROWS = 1000
 
 
+def _timestamp() -> str:
+    """Local timestamp with millisecond precision: 2001-01-01 13:00:00.123."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
 def _lock_for(notebook_id: int) -> threading.Lock:
     with _EXEC_LOCK_GUARD:
         return _EXEC_LOCKS.setdefault(notebook_id, threading.Lock())
@@ -42,8 +49,80 @@ def _lock_for(notebook_id: int) -> threading.Lock:
 # --------------------------------------------------------------------------- #
 # Kernel discovery
 # --------------------------------------------------------------------------- #
+def _jupyter_kernelspecs() -> list[tuple[str, str]]:
+    """Enumerate local Jupyter kernelspecs as (interpreter_path, display_name)."""
+    specs: list[tuple[str, str]] = []
+
+    # Preferred: ask the local jupyter CLI for every registered kernelspec
+    # (covers conda envs and non-default install locations).
+    jupyter_bin = shutil.which("jupyter")
+    if jupyter_bin:
+        try:
+            proc = subprocess.run(
+                [jupyter_bin, "kernelspec", "list", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            data = json.loads(proc.stdout or "{}")
+            for entry in (data.get("kernelspecs") or {}).values():
+                spec = entry.get("spec") or {}
+                argv = spec.get("argv") or []
+                interpreter = str(argv[0]) if argv else ""
+                if "python" not in Path(interpreter).name.lower():
+                    continue
+                name = str(spec.get("display_name") or "")
+                if name:
+                    specs.append((interpreter, name))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            specs = []
+
+    if specs:
+        return specs
+
+    # Fallback: scan the standard kernelspec directories.
+    search_dirs: list[Path] = []
+    env_path = os.environ.get("JUPYTER_PATH")
+    if env_path:
+        search_dirs.extend(Path(p) / "kernels" for p in env_path.split(os.pathsep) if p)
+    search_dirs.extend(
+        [
+            Path.home() / "Library" / "Jupyter" / "kernels",
+            Path.home() / ".local" / "share" / "jupyter" / "kernels",
+            Path(sys.prefix) / "share" / "jupyter" / "kernels",
+            Path("/usr/local/share/jupyter/kernels"),
+            Path("/usr/share/jupyter/kernels"),
+        ]
+    )
+    seen_dirs: set[Path] = set()
+    for base in search_dirs:
+        if not base.is_dir() or base in seen_dirs:
+            continue
+        seen_dirs.add(base)
+        for spec_dir in sorted(base.iterdir()):
+            kernel_json = spec_dir / "kernel.json"
+            if not kernel_json.is_file():
+                continue
+            try:
+                spec = json.loads(kernel_json.read_text(encoding="utf-8"))
+                argv = spec.get("argv") or []
+                interpreter = str(argv[0]) if argv else ""
+                if "python" not in Path(interpreter).name.lower():
+                    continue
+                name = str(spec.get("display_name") or spec_dir.name)
+                specs.append((interpreter, name))
+            except (OSError, ValueError, KeyError, IndexError):
+                continue
+    return specs
+
+
 def discover_kernels() -> list[dict[str, str]]:
-    """Return selectable Python interpreters; the first entry is auto-detect."""
+    """Return selectable Python interpreters; the first entry is auto-detect.
+
+    Local Jupyter kernelspecs (``jupyter kernelspec list`` equivalents) are
+    listed first, then well-known virtualenvs. System interpreters are not
+    listed.
+    """
     default_path = str(Path(sys.executable))
     kernels: list[dict[str, str]] = [
         {
@@ -54,6 +133,16 @@ def discover_kernels() -> list[dict[str, str]]:
         }
     ]
     seen = {default_path}
+    seen_names = {"默认（自动探测）"}
+
+    for interpreter, name in _jupyter_kernelspecs():
+        if interpreter in seen or name in seen_names:
+            continue
+        seen.add(interpreter)
+        seen_names.add(name)
+        kernels.append(
+            {"id": interpreter, "name": name, "path": interpreter, "isDefault": "false"}
+        )
 
     candidates: list[tuple[str, str]] = [
         (str(_BACKEND_ROOT / ".venv" / "bin" / "python"), "Deepnote 后端环境"),
@@ -71,18 +160,12 @@ def discover_kernels() -> list[dict[str, str]]:
                 if candidate.is_file():
                     candidates.append((str(candidate), env.name))
                     break
-    for system_path in (
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-        "/usr/bin/python3",
-    ):
-        if Path(system_path).is_file():
-            candidates.append((system_path, f"系统 Python ({Path(system_path).parent.name})"))
 
     for path, name in candidates:
-        if path in seen:
+        if path in seen or name in seen_names:
             continue
         seen.add(path)
+        seen_names.add(name)
         kernels.append(
             {"id": path, "name": name, "path": path, "isDefault": "false"}
         )
@@ -149,7 +232,7 @@ def _error_outputs(ename: str, evalue: str, traceback_text: str = "") -> list[di
     ]
 
 
-def execute_python(notebook_id: int, kernel: str, code: str) -> dict[str, Any]:
+def _execute_python_impl(notebook_id: int, kernel: str, code: str) -> dict[str, Any]:
     """Run one cell in the notebook's persistent Python session."""
     if not code.strip():
         return {"ok": True, "execution_count": 0, "outputs": []}
@@ -215,6 +298,17 @@ def execute_python(notebook_id: int, kernel: str, code: str) -> dict[str, Any]:
             }
 
 
+def execute_python(notebook_id: int, kernel: str, code: str) -> dict[str, Any]:
+    """Run one cell, annotating the result with timestamps and duration."""
+    started_at = _timestamp()
+    started = time.perf_counter()
+    result = _execute_python_impl(notebook_id, kernel, code)
+    result.setdefault("started_at", started_at)
+    result["finished_at"] = _timestamp()
+    result["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return result
+
+
 def stop_session(notebook_id: int) -> None:
     """Terminate the Python session belonging to one notebook."""
     _stop_session(notebook_id)
@@ -248,7 +342,7 @@ def _sql_error(stage: str, message: str, retries: int) -> dict[str, Any]:
         "row_count": 0,
         "truncated": False,
         "elapsed_ms": 0,
-        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "finished_at": _timestamp(),
         "explain_ok": False,
         "retries": retries,
         "error": {"stage": stage, "message": message},
@@ -356,7 +450,7 @@ def execute_sql(
             "row_count": len(rows),
             "truncated": len(rows) > _SQL_MAX_ROWS,
             "elapsed_ms": elapsed_ms,
-            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": _timestamp(),
             "explain_ok": explain,
             "retries": retries,
             "error": None,

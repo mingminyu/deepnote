@@ -66,7 +66,7 @@ function SidebarProvider({
       <div
         data-slot="sidebar-wrapper"
         data-state={open ? "expanded" : "collapsed"}
-        className={cn("group/sidebar-wrapper flex min-h-svh w-full", className)}
+        className={cn("group/sidebar-wrapper flex h-svh w-full overflow-hidden", className)}
         style={
           {
             "--sidebar-width": SIDEBAR_WIDTH,
@@ -159,7 +159,7 @@ function SidebarInset({ className, ...props }: React.ComponentProps<"main">) {
     <main
       data-slot="sidebar-inset"
       className={cn(
-        "bg-background relative flex min-h-svh w-full min-w-0 flex-1 flex-col",
+        "bg-background relative flex h-svh w-full min-w-0 flex-1 flex-col overflow-hidden",
         className
       )}
       {...props}
@@ -204,7 +204,13 @@ function SidebarGroup({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-sidebar="group"
-      className={cn("relative flex w-full min-w-0 flex-col p-2", className)}
+      className={cn(
+        "relative flex w-full min-w-0 flex-col p-2",
+        // In icon mode the content area already has horizontal padding; keep
+        // this layer padding-free so menu buttons fill the rail and center well.
+        "group-data-[collapsible=icon]/sidebar-wrapper:px-0",
+        className
+      )}
       {...props}
     />
   );

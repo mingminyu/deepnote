@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -37,20 +38,77 @@ from .schemas import (
 router = APIRouter()
 ANALYSIS_PERMISSION = "menu:workspace.analysis"
 
+# Items stay in the trash for this many days, then are purged automatically.
+TRASH_RETENTION_DAYS = 10
+
+
+def _trash_cutoff() -> str:
+    return (
+        datetime.now() - timedelta(days=TRASH_RETENTION_DAYS)
+    ).isoformat(timespec="seconds")
+
+
+def _purge_expired_trash(conn) -> None:
+    """Hard-delete trash items older than the retention window."""
+    cutoff = _trash_cutoff()
+    for row in conn.execute(
+        "SELECT id FROM analysis_notebooks "
+        "WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+        (cutoff,),
+    ).fetchall():
+        conn.execute(
+            "DELETE FROM analysis_versions WHERE notebook_id = ?", (row["id"],)
+        )
+    conn.execute(
+        "DELETE FROM analysis_notebooks "
+        "WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+        (cutoff,),
+    )
+    conn.execute(
+        "DELETE FROM analysis_dirs WHERE deleted_at IS NOT NULL AND deleted_at < ?",
+        (cutoff,),
+    )
+
+
+def _dir_subtree_ids(conn, root_id: int, user_id: int) -> list[int]:
+    """Collect a directory and all descendants, alive or deleted.
+
+    Used both when soft-deleting a project (descendants are still alive) and
+    when purging one from the trash (descendants were deleted in the same
+    batch — a deleted root cannot contain live children).
+    """
+    ids: list[int] = [root_id]
+    queue: list[int] = [root_id]
+    while queue:
+        current = queue.pop()
+        for child in conn.execute(
+            "SELECT id FROM analysis_dirs WHERE parent_id = ? AND owner_id = ?",
+            (current, user_id),
+        ).fetchall():
+            ids.append(child["id"])
+            queue.append(child["id"])
+    return ids
+
+
+def _placeholders(values: list[int]) -> str:
+    return ", ".join("?" for _ in values)
+
 
 def _owned_dir(conn, dir_id: int, user_id: int) -> Any:
     row = conn.execute(
-        "SELECT * FROM analysis_dirs WHERE id = ? AND owner_id = ?",
+        "SELECT * FROM analysis_dirs "
+        "WHERE id = ? AND owner_id = ? AND deleted_at IS NULL",
         (dir_id, user_id),
     ).fetchone()
     if row is None:
-        raise HTTPException(status_code=404, detail="目录不存在")
+        raise HTTPException(status_code=404, detail="项目不存在")
     return row
 
 
 def _owned_notebook(conn, notebook_id: int, user_id: int) -> Any:
     row = conn.execute(
-        "SELECT * FROM analysis_notebooks WHERE id = ? AND owner_id = ?",
+        "SELECT * FROM analysis_notebooks "
+        "WHERE id = ? AND owner_id = ? AND deleted_at IS NULL",
         (notebook_id, user_id),
     ).fetchone()
     if row is None:
@@ -74,7 +132,7 @@ def _unique_sibling_name(
     while True:
         sql = (
             f"SELECT id FROM {table} WHERE owner_id = ? AND {parent_col} = ? "
-            "AND name = ?"
+            "AND name = ? AND deleted_at IS NULL"
         )
         params: list[Any] = [owner_id, parent_id, candidate]
         if exclude_id:
@@ -115,6 +173,35 @@ def _dir_is_descendant(
     return False
 
 
+def _dir_archived(conn, dir_id: int, user_id: int) -> bool:
+    """True when dir_id itself or any of its ancestors is archived."""
+    seen: set[int] = set()
+    current = dir_id
+    while current and current not in seen:
+        seen.add(current)
+        row = conn.execute(
+            "SELECT parent_id, archived FROM analysis_dirs "
+            "WHERE id = ? AND owner_id = ?",
+            (current, user_id),
+        ).fetchone()
+        if row is None:
+            break
+        if row["archived"]:
+            return True
+        current = row["parent_id"]
+    return False
+
+
+def _ensure_project_editable(conn, dir_id: int, user_id: int) -> None:
+    if _dir_archived(conn, dir_id, user_id):
+        raise HTTPException(
+            status_code=403, detail="项目已归档，解除归档后才能编辑"
+        )
+
+
+WIDTH_MODES = {"default", "wide", "full"}
+
+
 def _default_cells() -> str:
     return json.dumps(
         [
@@ -139,6 +226,8 @@ def public_notebook(row: Any, with_cells: bool = True) -> dict[str, Any]:
         "dirId": row["dir_id"],
         "name": row["name"],
         "kernel": row["kernel"],
+        "widthMode": row["width_mode"] or "default",
+        "defaultDataSourceId": row["default_data_source_id"],
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
     }
@@ -199,14 +288,16 @@ def analysis_notebook_tree(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
     with connect() as conn:
+        _purge_expired_trash(conn)
         dirs = conn.execute(
-            "SELECT id, parent_id, name, sort_order FROM analysis_dirs "
-            "WHERE owner_id = ? ORDER BY parent_id, sort_order, id",
+            "SELECT id, parent_id, name, sort_order, archived, pinned FROM analysis_dirs "
+            "WHERE owner_id = ? AND deleted_at IS NULL "
+            "ORDER BY parent_id, sort_order, id",
             (user["id"],),
         ).fetchall()
         notebooks = conn.execute(
             "SELECT id, dir_id, name, kernel, sort_order, updated_at "
-            "FROM analysis_notebooks WHERE owner_id = ? "
+            "FROM analysis_notebooks WHERE owner_id = ? AND deleted_at IS NULL "
             "ORDER BY dir_id, sort_order, id",
             (user["id"],),
         ).fetchall()
@@ -217,6 +308,8 @@ def analysis_notebook_tree(
                 "parentId": row["parent_id"],
                 "name": row["name"],
                 "sortOrder": row["sort_order"],
+                "archived": bool(row["archived"]),
+                "pinned": bool(row["pinned"]),
             }
             for row in dirs
         ],
@@ -232,6 +325,258 @@ def analysis_notebook_tree(
             for row in notebooks
         ],
     }
+
+
+# --------------------------------------------------------------------------- #
+# Trash: soft-deleted items are kept for TRASH_RETENTION_DAYS, then purged.
+# Static paths must be declared before /notebooks/{notebook_id}.
+# --------------------------------------------------------------------------- #
+@router.get("/notebooks/trash")
+def analysis_trash(user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION))):
+    with connect() as conn:
+        _purge_expired_trash(conn)
+        deleted_dirs = conn.execute(
+            "SELECT id, parent_id, name, deleted_at FROM analysis_dirs "
+            "WHERE owner_id = ? AND deleted_at IS NOT NULL "
+            "ORDER BY deleted_at DESC, id",
+            (user["id"],),
+        ).fetchall()
+        deleted_notebooks = conn.execute(
+            "SELECT id, dir_id, name, deleted_at FROM analysis_notebooks "
+            "WHERE owner_id = ? AND deleted_at IS NOT NULL "
+            "ORDER BY deleted_at DESC, id",
+            (user["id"],),
+        ).fetchall()
+    deleted_dir_ids = {row["id"] for row in deleted_dirs}
+    return {
+        "dirs": [
+            {
+                "id": row["id"],
+                "parentId": row["parent_id"],
+                "name": row["name"],
+                "deletedAt": row["deleted_at"],
+            }
+            # Only delete-roots are listed; children reappear when the root
+            # is restored because the whole subtree shares the batch timestamp.
+            for row in deleted_dirs
+            if row["parent_id"] not in deleted_dir_ids
+        ],
+        "notebooks": [
+            {
+                "id": row["id"],
+                "dirId": row["dir_id"],
+                "name": row["name"],
+                "deletedAt": row["deleted_at"],
+            }
+            for row in deleted_notebooks
+            if row["dir_id"] not in deleted_dir_ids
+        ],
+    }
+
+
+@router.delete("/notebooks/trash", status_code=status.HTTP_204_NO_CONTENT)
+def empty_analysis_trash(
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Permanently delete every trashed item of the current user."""
+    with connect() as conn:
+        for row in conn.execute(
+            "SELECT id FROM analysis_notebooks "
+            "WHERE owner_id = ? AND deleted_at IS NOT NULL",
+            (user["id"],),
+        ).fetchall():
+            conn.execute(
+                "DELETE FROM analysis_versions WHERE notebook_id = ?", (row["id"],)
+            )
+        conn.execute(
+            "DELETE FROM analysis_notebooks "
+            "WHERE owner_id = ? AND deleted_at IS NOT NULL",
+            (user["id"],),
+        )
+        conn.execute(
+            "DELETE FROM analysis_dirs WHERE owner_id = ? AND deleted_at IS NOT NULL",
+            (user["id"],),
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/notebooks/dirs/{dir_id}/restore")
+def restore_analysis_dir(
+    dir_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Restore a deleted project and the subtree deleted in the same batch."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM analysis_dirs "
+            "WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL",
+            (dir_id, user["id"]),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="垃圾箱中不存在该项目")
+        batch_ts = row["deleted_at"]
+
+        # Lift to root when the parent is gone or still in the trash.
+        parent_id = row["parent_id"]
+        if parent_id:
+            parent = conn.execute(
+                "SELECT deleted_at FROM analysis_dirs WHERE id = ? AND owner_id = ?",
+                (parent_id, user["id"]),
+            ).fetchone()
+            if parent is None or parent["deleted_at"] is not None:
+                parent_id = 0
+        name = _unique_sibling_name(
+            conn, "analysis_dirs", user["id"], "parent_id", parent_id, row["name"], dir_id
+        )
+        conn.execute(
+            "UPDATE analysis_dirs SET deleted_at = NULL, parent_id = ?, name = ?, "
+            "updated_at = ? WHERE id = ?",
+            (parent_id, name, now_iso(), dir_id),
+        )
+
+        # Restore descendant directories deleted in the same batch.
+        restored_ids = [dir_id]
+        queue: list[int] = [dir_id]
+        while queue:
+            current = queue.pop()
+            for child in conn.execute(
+                "SELECT * FROM analysis_dirs "
+                "WHERE parent_id = ? AND owner_id = ? AND deleted_at = ?",
+                (current, user["id"], batch_ts),
+            ).fetchall():
+                child_name = _unique_sibling_name(
+                    conn,
+                    "analysis_dirs",
+                    user["id"],
+                    "parent_id",
+                    current,
+                    child["name"],
+                    child["id"],
+                )
+                conn.execute(
+                    "UPDATE analysis_dirs SET deleted_at = NULL, name = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (child_name, now_iso(), child["id"]),
+                )
+                restored_ids.append(child["id"])
+                queue.append(child["id"])
+
+        for notebook in conn.execute(
+            "SELECT * FROM analysis_notebooks "
+            f"WHERE dir_id IN ({_placeholders(restored_ids)}) "
+            "AND owner_id = ? AND deleted_at = ?",
+            [*restored_ids, user["id"], batch_ts],
+        ).fetchall():
+            nb_name = _unique_sibling_name(
+                conn,
+                "analysis_notebooks",
+                user["id"],
+                "dir_id",
+                notebook["dir_id"],
+                notebook["name"],
+                notebook["id"],
+            )
+            conn.execute(
+                "UPDATE analysis_notebooks SET deleted_at = NULL, name = ?, "
+                "updated_at = ? WHERE id = ?",
+                (nb_name, now_iso(), notebook["id"]),
+            )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete("/notebooks/dirs/{dir_id}/purge", status_code=status.HTTP_204_NO_CONTENT)
+def purge_analysis_dir(
+    dir_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Permanently delete one trashed project and everything inside it."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM analysis_dirs "
+            "WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL",
+            (dir_id, user["id"]),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="垃圾箱中不存在该项目")
+        ids = _dir_subtree_ids(conn, dir_id, user["id"])
+        for nb in conn.execute(
+            "SELECT id FROM analysis_notebooks "
+            f"WHERE dir_id IN ({_placeholders(ids)}) AND owner_id = ?",
+            [*ids, user["id"]],
+        ).fetchall():
+            conn.execute(
+                "DELETE FROM analysis_versions WHERE notebook_id = ?", (nb["id"],)
+            )
+            stop_session(nb["id"])
+        conn.execute(
+            "DELETE FROM analysis_notebooks "
+            f"WHERE dir_id IN ({_placeholders(ids)}) AND owner_id = ?",
+            [*ids, user["id"]],
+        )
+        conn.execute(
+            f"DELETE FROM analysis_dirs WHERE id IN ({_placeholders(ids)}) AND owner_id = ?",
+            [*ids, user["id"]],
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/notebooks/{notebook_id}/restore")
+def restore_analysis_notebook(
+    notebook_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM analysis_notebooks "
+            "WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL",
+            (notebook_id, user["id"]),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="垃圾箱中不存在该笔记")
+        dir_id = row["dir_id"]
+        if dir_id:
+            parent = conn.execute(
+                "SELECT deleted_at FROM analysis_dirs WHERE id = ? AND owner_id = ?",
+                (dir_id, user["id"]),
+            ).fetchone()
+            if parent is None or parent["deleted_at"] is not None:
+                dir_id = 0
+        name = _unique_sibling_name(
+            conn, "analysis_notebooks", user["id"], "dir_id", dir_id, row["name"], notebook_id
+        )
+        conn.execute(
+            "UPDATE analysis_notebooks SET deleted_at = NULL, dir_id = ?, name = ?, "
+            "updated_at = ? WHERE id = ?",
+            (dir_id, name, now_iso(), notebook_id),
+        )
+        updated = conn.execute(
+            "SELECT * FROM analysis_notebooks WHERE id = ?", (notebook_id,)
+        ).fetchone()
+    return public_notebook(updated)
+
+
+@router.delete(
+    "/notebooks/{notebook_id}/purge", status_code=status.HTTP_204_NO_CONTENT
+)
+def purge_analysis_notebook(
+    notebook_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Permanently delete one trashed notebook and its version snapshots."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id FROM analysis_notebooks "
+            "WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL",
+            (notebook_id, user["id"]),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="垃圾箱中不存在该笔记")
+        conn.execute(
+            "DELETE FROM analysis_versions WHERE notebook_id = ?", (notebook_id,)
+        )
+        conn.execute("DELETE FROM analysis_notebooks WHERE id = ?", (notebook_id,))
+    stop_session(notebook_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/notebooks/execute/python")
@@ -264,12 +609,13 @@ def create_analysis_dir(
 ):
     name = body.name.strip()
     if not name:
-        raise HTTPException(status_code=400, detail="目录名称不能为空")
+        raise HTTPException(status_code=400, detail="项目名称不能为空")
+    # Projects are always created at the root. Nested layouts can still arise
+    # from moving existing projects, but creation itself is root-only.
+    parent_id = 0
     with connect() as conn:
-        if body.parent_id:
-            _owned_dir(conn, body.parent_id, user["id"])
         unique = _unique_sibling_name(
-            conn, "analysis_dirs", user["id"], "parent_id", body.parent_id, name
+            conn, "analysis_dirs", user["id"], "parent_id", parent_id, name
         )
         ts = now_iso()
         cursor = conn.execute(
@@ -278,9 +624,9 @@ def create_analysis_dir(
             "VALUES (?, ?, ?, ?, ?, ?)",
             (
                 user["id"],
-                body.parent_id,
+                parent_id,
                 unique,
-                _next_sort(conn, "analysis_dirs", user["id"], "parent_id", body.parent_id),
+                _next_sort(conn, "analysis_dirs", user["id"], "parent_id", parent_id),
                 ts,
                 ts,
             ),
@@ -293,6 +639,8 @@ def create_analysis_dir(
         "parentId": row["parent_id"],
         "name": row["name"],
         "sortOrder": row["sort_order"],
+        "archived": bool(row["archived"]),
+        "pinned": bool(row["pinned"]),
     }
 
 
@@ -304,13 +652,13 @@ def update_analysis_dir(
 ):
     name = body.name.strip()
     if not name:
-        raise HTTPException(status_code=400, detail="目录名称不能为空")
+        raise HTTPException(status_code=400, detail="项目名称不能为空")
     with connect() as conn:
         row = _owned_dir(conn, dir_id, user["id"])
         if body.parent_id:
             _owned_dir(conn, body.parent_id, user["id"])
             if _dir_is_descendant(conn, dir_id, body.parent_id, user["id"]):
-                raise HTTPException(status_code=400, detail="不能把目录移动到自己的子目录中")
+                raise HTTPException(status_code=400, detail="不能把项目移动到自己的子项目中")
         unique = _unique_sibling_name(
             conn,
             "analysis_dirs",
@@ -334,7 +682,69 @@ def update_analysis_dir(
         "parentId": updated["parent_id"],
         "name": updated["name"],
         "sortOrder": updated["sort_order"],
+        "archived": bool(updated["archived"]),
+        "pinned": bool(updated["pinned"]),
     }
+
+
+@router.post("/notebooks/dirs/{dir_id}/pin")
+def pin_analysis_dir(
+    dir_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Pin a project so it stays at the top of its level in the sidebar."""
+    with connect() as conn:
+        _owned_dir(conn, dir_id, user["id"])
+        conn.execute(
+            "UPDATE analysis_dirs SET pinned = 1, updated_at = ? WHERE id = ?",
+            (now_iso(), dir_id),
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/notebooks/dirs/{dir_id}/unpin")
+def unpin_analysis_dir(
+    dir_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Remove a project's pinned state."""
+    with connect() as conn:
+        _owned_dir(conn, dir_id, user["id"])
+        conn.execute(
+            "UPDATE analysis_dirs SET pinned = 0, updated_at = ? WHERE id = ?",
+            (now_iso(), dir_id),
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/notebooks/dirs/{dir_id}/archive")
+def archive_analysis_dir(
+    dir_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Archive a project: its notebooks become read-only until unarchived."""
+    with connect() as conn:
+        _owned_dir(conn, dir_id, user["id"])
+        conn.execute(
+            "UPDATE analysis_dirs SET archived = 1, updated_at = ? WHERE id = ?",
+            (now_iso(), dir_id),
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/notebooks/dirs/{dir_id}/unarchive")
+def unarchive_analysis_dir(
+    dir_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Lift the archived state so the project becomes editable again."""
+    with connect() as conn:
+        _owned_dir(conn, dir_id, user["id"])
+        conn.execute(
+            "UPDATE analysis_dirs SET archived = 0, updated_at = ? WHERE id = ?",
+            (now_iso(), dir_id),
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/notebooks/dirs/{dir_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -342,48 +752,21 @@ def delete_analysis_dir(
     dir_id: int,
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
-    """Delete a folder while lifting its children and notebooks to its parent."""
+    """Move a project (with its whole subtree) into the trash (soft delete)."""
     with connect() as conn:
-        row = _owned_dir(conn, dir_id, user["id"])
-        parent_id = row["parent_id"]
+        _owned_dir(conn, dir_id, user["id"])
         ts = now_iso()
-        for child in conn.execute(
-            "SELECT * FROM analysis_dirs WHERE parent_id = ? AND owner_id = ?",
-            (dir_id, user["id"]),
-        ).fetchall():
-            lifted = _unique_sibling_name(
-                conn,
-                "analysis_dirs",
-                user["id"],
-                "parent_id",
-                parent_id,
-                child["name"],
-                child["id"],
-            )
-            conn.execute(
-                "UPDATE analysis_dirs SET parent_id = ?, name = ?, updated_at = ? "
-                "WHERE id = ?",
-                (parent_id, lifted, ts, child["id"]),
-            )
-        for notebook in conn.execute(
-            "SELECT * FROM analysis_notebooks WHERE dir_id = ? AND owner_id = ?",
-            (dir_id, user["id"]),
-        ).fetchall():
-            lifted = _unique_sibling_name(
-                conn,
-                "analysis_notebooks",
-                user["id"],
-                "dir_id",
-                parent_id,
-                notebook["name"],
-                notebook["id"],
-            )
-            conn.execute(
-                "UPDATE analysis_notebooks SET dir_id = ?, name = ?, updated_at = ? "
-                "WHERE id = ?",
-                (parent_id, lifted, ts, notebook["id"]),
-            )
-        conn.execute("DELETE FROM analysis_dirs WHERE id = ?", (dir_id,))
+        ids = _dir_subtree_ids(conn, dir_id, user["id"])
+        conn.execute(
+            "UPDATE analysis_dirs SET deleted_at = ?, updated_at = ? "
+            f"WHERE id IN ({_placeholders(ids)}) AND owner_id = ?",
+            [ts, ts, *ids, user["id"]],
+        )
+        conn.execute(
+            "UPDATE analysis_notebooks SET deleted_at = ?, updated_at = ? "
+            f"WHERE dir_id IN ({_placeholders(ids)}) AND owner_id = ?",
+            [ts, ts, *ids, user["id"]],
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -398,6 +781,7 @@ def create_analysis_notebook(
     with connect() as conn:
         if body.dir_id:
             _owned_dir(conn, body.dir_id, user["id"])
+            _ensure_project_editable(conn, body.dir_id, user["id"])
         unique = _unique_sibling_name(
             conn, "analysis_notebooks", user["id"], "dir_id", body.dir_id, name
         )
@@ -442,8 +826,11 @@ def save_analysis_notebook(
     if not name:
         raise HTTPException(status_code=400, detail="笔记名称不能为空")
     kernel = _validate_kernel(body.kernel)
+    if body.width_mode not in WIDTH_MODES:
+        raise HTTPException(status_code=400, detail="宽度设置无效")
     with connect() as conn:
         row = _owned_notebook(conn, notebook_id, user["id"])
+        _ensure_project_editable(conn, row["dir_id"], user["id"])
         unique = _unique_sibling_name(
             conn,
             "analysis_notebooks",
@@ -455,11 +842,14 @@ def save_analysis_notebook(
         )
         conn.execute(
             "UPDATE analysis_notebooks SET name = ?, kernel = ?, cells = ?, "
-            "updated_at = ? WHERE id = ?",
+            "width_mode = ?, default_data_source_id = ?, updated_at = ? "
+            "WHERE id = ?",
             (
                 unique,
                 kernel,
                 json.dumps(body.cells, ensure_ascii=False),
+                body.width_mode,
+                body.default_data_source_id,
                 now_iso(),
                 notebook_id,
             ),
@@ -478,8 +868,10 @@ def move_analysis_notebook(
 ):
     with connect() as conn:
         row = _owned_notebook(conn, notebook_id, user["id"])
+        _ensure_project_editable(conn, row["dir_id"], user["id"])
         if body.dir_id:
             _owned_dir(conn, body.dir_id, user["id"])
+            _ensure_project_editable(conn, body.dir_id, user["id"])
         unique = _unique_sibling_name(
             conn,
             "analysis_notebooks",
@@ -506,12 +898,14 @@ def delete_analysis_notebook(
     notebook_id: int,
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
+    """Move a notebook into the trash (soft delete, kept for 10 days)."""
     with connect() as conn:
         _owned_notebook(conn, notebook_id, user["id"])
         conn.execute(
-            "DELETE FROM analysis_versions WHERE notebook_id = ?", (notebook_id,)
+            "UPDATE analysis_notebooks SET deleted_at = ?, updated_at = ? "
+            "WHERE id = ?",
+            (now_iso(), now_iso(), notebook_id),
         )
-        conn.execute("DELETE FROM analysis_notebooks WHERE id = ?", (notebook_id,))
     stop_session(notebook_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -526,6 +920,7 @@ def create_notebook_version(
 ):
     with connect() as conn:
         row = _owned_notebook(conn, notebook_id, user["id"])
+        _ensure_project_editable(conn, row["dir_id"], user["id"])
         version = _create_snapshot(conn, notebook_id, row, body.label.strip())
     return {"version": version, "createdAt": now_iso()}
 
@@ -561,6 +956,7 @@ def restore_notebook_version(
 ):
     with connect() as conn:
         row = _owned_notebook(conn, notebook_id, user["id"])
+        _ensure_project_editable(conn, row["dir_id"], user["id"])
         snapshot_row = conn.execute(
             "SELECT * FROM analysis_versions WHERE notebook_id = ? AND version = ?",
             (notebook_id, version),

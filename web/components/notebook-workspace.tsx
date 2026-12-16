@@ -2,11 +2,13 @@
 
 import * as React from "react";
 import {
+  ArchiveRestore,
   ChartNoAxesCombined,
   ChevronRight,
   History,
   RefreshCw,
   Save,
+  Settings,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -16,6 +18,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -29,23 +32,26 @@ import {
 import { useSession } from "@/lib/auth";
 import type { DataSourceOption } from "@/lib/data-sources";
 import * as notebooksApi from "@/lib/notebooks";
-import type {
-  AnalysisDir,
-  KernelOption,
-  NotebookCell,
-  NotebookDetail,
-  NotebookMeta,
-  NotebookVersion,
-  TreePayload,
+import {
+  errMsg,
+  type AnalysisDir,
+  type KernelOption,
+  type NotebookCell,
+  type NotebookDetail,
+  type NotebookMeta,
+  type NotebookVersion,
+  type NotebookWidthMode,
+  type TreePayload,
 } from "@/lib/notebooks";
 import { NotebookCell as CellView } from "@/components/notebook-cell";
 import { NotebookSidebar } from "@/components/notebook-sidebar";
-
-function errMsg(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+import { useConfirm } from "@/components/confirm-dialog";
+import { DataSourceIcon } from "@/components/data-source-icon";
 
 const DEFAULT_TREE: TreePayload = { dirs: [], notebooks: [] };
+
+/** 鼠标与键盘无操作多久后触发自动保存（毫秒）。 */
+const AUTO_SAVE_IDLE_MS = 5_000;
 
 export default function NotebookWorkspace() {
   const { data: session } = useSession();
@@ -60,22 +66,113 @@ export default function NotebookWorkspace() {
   const [runningId, setRunningId] = React.useState<string | null>(null);
   const [versionsOpen, setVersionsOpen] = React.useState(false);
   const [versions, setVersions] = React.useState<NotebookVersion[]>([]);
+  const [settingsOpen, setSettingsOpen] = React.useState(false);
+  const [settingsBusy, setSettingsBusy] = React.useState(false);
+  const [settingsDraft, setSettingsDraft] = React.useState<{
+    widthMode: NotebookWidthMode;
+    defaultDataSourceId: number;
+  }>({ widthMode: "default", defaultDataSourceId: 0 });
   const [expandedDirs, setExpandedDirs] = React.useState<Set<number>>(new Set());
+  const [treeVersion, setTreeVersion] = React.useState(0);
   const [sidebarWidth, setSidebarWidth] = React.useState(() => {
     if (typeof window === "undefined") return 250;
     const stored = Number(window.localStorage.getItem("deepnote.analysis.sidebarWidth"));
     return stored >= 180 && stored <= 460 ? stored : 250;
   });
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
+  const [titleEditing, setTitleEditing] = React.useState(false);
+  const [titleDraft, setTitleDraft] = React.useState("");
+  const { confirm, confirmDialog } = useConfirm();
+
+  function commitTitleEdit() {
+    setTitleEditing(false);
+    const name = titleDraft.trim();
+    if (!notebook || !name || name === notebook.name) return;
+    mutate((current) => ({ ...current, name }));
+    void flushSave().then(() => refreshTree());
+    toast.success("笔记已重命名");
+  }
+
+  function startTitleEdit() {
+    if (!notebook) return;
+    if (notebookArchived(notebook.dirId)) {
+      toast.error("项目已归档，解除归档后才能编辑");
+      return;
+    }
+    setTitleDraft(notebook.name);
+    setTitleEditing(true);
+  }
 
   const notebookRef = React.useRef<NotebookDetail | null>(notebook);
   const statusRef = React.useRef(saveStatus);
+  const saveChainRef = React.useRef<Promise<unknown>>(Promise.resolve());
   notebookRef.current = notebook;
   statusRef.current = saveStatus;
+
+  /** 所有保存请求串行执行，避免自动保存与设置保存相互覆盖。 */
+  function persistNotebook(
+    current: NotebookDetail,
+    settings?: { widthMode?: NotebookWidthMode; defaultDataSourceId?: number }
+  ) {
+    const payload = {
+      name: current.name,
+      kernel: current.kernel,
+      cells: current.cells,
+      width_mode: settings?.widthMode ?? current.widthMode,
+      default_data_source_id:
+        settings?.defaultDataSourceId ?? current.defaultDataSourceId,
+    };
+    const job = saveChainRef.current.then(() =>
+      notebooksApi.saveNotebook(current.id, payload)
+    );
+    saveChainRef.current = job.then(
+      () => undefined,
+      () => undefined
+    );
+    return job;
+  }
+
+  /** 打开设置弹窗时从服务端最新数据初始化草稿。 */
+  async function openSettings() {
+    if (!notebook) return;
+    setSettingsDraft({
+      widthMode: notebook.widthMode,
+      defaultDataSourceId: notebook.defaultDataSourceId,
+    });
+    setSettingsOpen(true);
+    try {
+      const fresh = await notebooksApi.getNotebook(notebook.id);
+      setSettingsDraft({
+        widthMode: fresh.widthMode,
+        defaultDataSourceId: fresh.defaultDataSourceId,
+      });
+    } catch {
+      // 草稿已用本地数据初始化，读取失败时仍可编辑。
+    }
+  }
+
+  /** 一次性保存宽度与默认数据源，关闭弹窗后再次打开读取最新值。 */
+  async function saveSettings() {
+    const current = notebookRef.current;
+    if (!current) return;
+    setSettingsBusy(true);
+    try {
+      const saved = await persistNotebook(current, settingsDraft);
+      setNotebook(saved);
+      setSaveStatus("saved");
+      setSettingsOpen(false);
+      toast.success("笔记设置已保存");
+    } catch (error) {
+      toast.error(`保存设置失败：${errMsg(error)}`);
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
 
   const refreshTree = React.useCallback(async () => {
     const data = await notebooksApi.getTree();
     setTree(data);
+    setTreeVersion((version) => version + 1);
     return data;
   }, []);
 
@@ -94,8 +191,10 @@ export default function NotebookWorkspace() {
   React.useEffect(() => {
     if (activeId === null) {
       setNotebook(null);
+      setSettingsOpen(false);
       return;
     }
+    setSettingsOpen(false);
     notebooksApi
       .getNotebook(activeId)
       .then((data) => {
@@ -109,19 +208,34 @@ export default function NotebookWorkspace() {
     window.localStorage.setItem("deepnote.analysis.sidebarWidth", String(sidebarWidth));
   }, [sidebarWidth]);
 
-  // Debounced autosave: every cell / kernel / name edit is persisted.
+  // 自动保存：等待鼠标与键盘无操作 AUTO_SAVE_IDLE_MS 后写盘，编辑过程中不打断。
+  const lastActivityRef = React.useRef(Date.now());
+
+  React.useEffect(() => {
+    const mark = () => {
+      lastActivityRef.current = Date.now();
+    };
+    const events: Array<keyof WindowEventMap> = [
+      "pointerdown",
+      "keydown",
+      "mousemove",
+      "wheel",
+    ];
+    events.forEach((event) =>
+      window.addEventListener(event, mark, { passive: true })
+    );
+    return () => events.forEach((event) => window.removeEventListener(event, mark));
+  }, []);
+
   React.useEffect(() => {
     if (!notebook || saveStatus !== "dirty") return;
-    const timer = window.setTimeout(async () => {
+    const timer = window.setInterval(async () => {
+      if (Date.now() - lastActivityRef.current < AUTO_SAVE_IDLE_MS) return;
       const current = notebookRef.current;
       if (!current) return;
       setSaveStatus("saving");
       try {
-        const saved = await notebooksApi.saveNotebook(current.id, {
-          name: current.name,
-          kernel: current.kernel,
-          cells: current.cells,
-        });
+        const saved = await persistNotebook(current);
         setNotebook(saved);
         setSaveStatus("saved");
         setTree((previous) => ({
@@ -134,8 +248,8 @@ export default function NotebookWorkspace() {
         toast.error(`自动保存失败：${errMsg(error)}`);
         setSaveStatus("dirty");
       }
-    }, 800);
-    return () => window.clearTimeout(timer);
+    }, 1000);
+    return () => window.clearInterval(timer);
   }, [notebook, saveStatus]);
 
   function mutate(update: (current: NotebookDetail) => NotebookDetail) {
@@ -146,12 +260,10 @@ export default function NotebookWorkspace() {
   async function flushSave() {
     const current = notebookRef.current;
     if (!current || statusRef.current !== "dirty") return;
+    // 归档项目只读：不允许保存，避免后端 403。
+    if (notebookArchived(current.dirId)) return;
     try {
-      const saved = await notebooksApi.saveNotebook(current.id, {
-        name: current.name,
-        kernel: current.kernel,
-        cells: current.cells,
-      });
+      const saved = await persistNotebook(current);
       setNotebook(saved);
       setSaveStatus("saved");
     } catch (error) {
@@ -175,9 +287,8 @@ export default function NotebookWorkspace() {
     });
   }
 
-  async function createDir(parentId: number) {
-    const name = window.prompt("新目录名称", "新建目录");
-    if (!name?.trim()) return;
+  async function createDir(parentId: number, name: string) {
+    if (!name.trim()) return;
     try {
       await notebooksApi.createDir(name.trim(), parentId);
       if (parentId) setExpandedDirs((previous) => new Set(previous).add(parentId));
@@ -189,9 +300,8 @@ export default function NotebookWorkspace() {
     }
   }
 
-  async function renameDir(dir: AnalysisDir) {
-    const name = window.prompt("重命名目录", dir.name);
-    if (!name?.trim() || name.trim() === dir.name) return;
+  async function renameDir(dir: AnalysisDir, name: string) {
+    if (!name.trim() || name.trim() === dir.name) return;
     try {
       await notebooksApi.updateDir(dir.id, name.trim(), dir.parentId);
       await refreshTree();
@@ -202,12 +312,20 @@ export default function NotebookWorkspace() {
   }
 
   async function deleteDir(dir: AnalysisDir) {
-    if (!window.confirm(`删除目录「${dir.name}」？其中的笔记会移动到上级目录。`)) return;
+    if (
+      !(await confirm({
+        title: `删除项目「${dir.name}」？`,
+        description: "项目内的内容将移入垃圾箱，10 天后自动清除。",
+        confirmText: "移入垃圾箱",
+        destructive: true,
+      }))
+    )
+      return;
     try {
       await notebooksApi.deleteDir(dir.id);
       if (activeDirId === dir.id) setActiveDirId(dir.parentId);
       await refreshTree();
-      toast.success("目录已删除");
+      toast.success("已移入垃圾箱");
     } catch (error) {
       toast.error(errMsg(error));
     }
@@ -225,9 +343,8 @@ export default function NotebookWorkspace() {
     }
   }
 
-  async function createNotebookItem(dirId: number) {
-    const name = window.prompt("笔记名称", "未命名笔记");
-    if (!name?.trim()) return;
+  async function createNotebookItem(dirId: number, name: string) {
+    if (!name.trim()) return;
     try {
       const created = await notebooksApi.createNotebook(dirId, name.trim());
       if (dirId) setExpandedDirs((previous) => new Set(previous).add(dirId));
@@ -240,20 +357,19 @@ export default function NotebookWorkspace() {
     }
   }
 
-  async function renameNotebook(item: NotebookMeta) {
-    const name = window.prompt("重命名笔记", item.name);
-    if (!name?.trim() || name.trim() === item.name) return;
+  async function renameNotebook(item: NotebookMeta, name: string) {
+    if (!name.trim() || name.trim() === item.name) return;
+    if (notebookArchived(item.dirId)) {
+      toast.error("项目已归档，解除归档后才能编辑");
+      return;
+    }
     if (item.id === activeId && notebook) {
       mutate((current) => ({ ...current, name: name.trim() }));
       await flushSave();
     } else {
       try {
         const current = await notebooksApi.getNotebook(item.id);
-        await notebooksApi.saveNotebook(item.id, {
-          name: name.trim(),
-          kernel: current.kernel,
-          cells: current.cells,
-        });
+        await persistNotebook({ ...current, name: name.trim() });
       } catch (error) {
         toast.error(errMsg(error));
         return;
@@ -264,12 +380,20 @@ export default function NotebookWorkspace() {
   }
 
   async function deleteNotebookItem(item: NotebookMeta) {
-    if (!window.confirm(`删除笔记「${item.name}」？该操作不可撤销。`)) return;
+    if (
+      !(await confirm({
+        title: `删除笔记「${item.name}」？`,
+        description: "笔记将移入垃圾箱，10 天后自动清除。",
+        confirmText: "移入垃圾箱",
+        destructive: true,
+      }))
+    )
+      return;
     try {
       await notebooksApi.deleteNotebook(item.id);
       if (activeId === item.id) setActiveId(null);
       await refreshTree();
-      toast.success("笔记已删除");
+      toast.success("已移入垃圾箱");
     } catch (error) {
       toast.error(errMsg(error));
     }
@@ -323,6 +447,36 @@ export default function NotebookWorkspace() {
     });
   }
 
+  function reorderCell(from: number, to: number) {
+    if (!notebook) return;
+    const target = Math.max(0, Math.min(notebook.cells.length - 1, to));
+    if (from === target) return;
+    mutate((current) => {
+      const cells = [...current.cells];
+      const [moved] = cells.splice(from, 1);
+      cells.splice(from < target ? target - 1 : target, 0, moved);
+      return { ...current, cells };
+    });
+  }
+
+  function duplicateCell(index: number) {
+    if (!notebook) return;
+    mutate((current) => {
+      const source = current.cells[index];
+      const copy: NotebookCell = {
+        ...source,
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        outputs: [],
+        sqlResult: null,
+        executionCount: null,
+        comments: [],
+      };
+      const cells = [...current.cells];
+      cells.splice(index + 1, 0, copy);
+      return { ...current, cells };
+    });
+  }
+
   function addComment(cellId: string, content: string) {
     const cell = notebook?.cells.find((item) => item.id === cellId);
     if (!cell) return;
@@ -334,9 +488,19 @@ export default function NotebookWorkspace() {
           id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
           author,
           content,
-          createdAt: new Date().toLocaleString("zh-CN", { hour12: false }),
+          createdAt: new Date().toISOString(),
         },
       ],
+    });
+  }
+
+  function updateComment(cellId: string, commentId: string, content: string) {
+    const cell = notebook?.cells.find((item) => item.id === cellId);
+    if (!cell) return;
+    patchCell(cellId, {
+      comments: cell.comments.map((comment) =>
+        comment.id === commentId ? { ...comment, content } : comment
+      ),
     });
   }
 
@@ -356,23 +520,33 @@ export default function NotebookWorkspace() {
       toast.error("单元内容为空，请先输入代码");
       return;
     }
-    if (cell.language === "sql" && !cell.dataSourceId) {
-      toast.error("请先为该 SQL 单元选择数据源");
+    if (cell.language === "sql") {
+      const dataSourceId = cell.dataSourceId || notebook.defaultDataSourceId;
+      if (!dataSourceId) {
+        toast.error("请先在笔记设置中选择默认数据源，或为该单元选择数据源");
+        return;
+      }
+      setRunningId(cellId);
+      try {
+        const result = await notebooksApi.runSql(dataSourceId, cell.source, true);
+        patchCell(cellId, { sqlResult: result });
+        if (!result.ok) toast.error(`SQL 执行失败：${result.error?.message ?? "未知错误"}`);
+      } catch (error) {
+        toast.error(errMsg(error));
+      } finally {
+        setRunningId(null);
+      }
       return;
     }
     setRunningId(cellId);
     try {
-      if (cell.language === "python") {
-        const result = await notebooksApi.runPython(notebook.id, cell.source);
-        patchCell(cellId, {
-          outputs: result.outputs,
-          executionCount: result.execution_count,
-        });
-      } else {
-        const result = await notebooksApi.runSql(cell.dataSourceId, cell.source, cell.explain);
-        patchCell(cellId, { sqlResult: result });
-        if (!result.ok) toast.error(`SQL 执行失败：${result.error?.message ?? "未知错误"}`);
-      }
+      const result = await notebooksApi.runPython(notebook.id, cell.source);
+      patchCell(cellId, {
+        outputs: result.outputs,
+        executionCount: result.execution_count,
+        startedAt: result.started_at,
+        durationMs: result.duration_ms,
+      });
     } catch (error) {
       toast.error(errMsg(error));
     } finally {
@@ -404,7 +578,14 @@ export default function NotebookWorkspace() {
 
   async function restoreVersion(version: number) {
     if (!notebook) return;
-    if (!window.confirm(`确认恢复到版本 v${version}？恢复前会自动备份当前内容。`)) return;
+    if (
+      !(await confirm({
+        title: `恢复到版本 v${version}？`,
+        description: "恢复前会自动备份当前内容。",
+        confirmText: "恢复",
+      }))
+    )
+      return;
     try {
       const restored = await notebooksApi.restoreVersion(notebook.id, version);
       setNotebook(restored);
@@ -418,7 +599,16 @@ export default function NotebookWorkspace() {
   }
 
   async function removeVersion(version: number) {
-    if (!notebook || !window.confirm(`删除版本快照 v${version}？`)) return;
+    if (
+      !notebook ||
+      !(await confirm({
+        title: `删除版本快照 v${version}？`,
+        description: "删除后不可恢复。",
+        confirmText: "删除",
+        destructive: true,
+      }))
+    )
+      return;
     try {
       await notebooksApi.deleteVersion(notebook.id, version);
       setVersions(await notebooksApi.getVersions(notebook.id));
@@ -440,6 +630,55 @@ export default function NotebookWorkspace() {
     return path;
   }
 
+  /** 笔记所在项目（含任一祖先项目）是否处于归档状态。 */
+  function notebookArchived(dirId: number): boolean {
+    let current = dirId;
+    while (current) {
+      const dir = tree.dirs.find((item) => item.id === current);
+      if (!dir) break;
+      if (dir.archived) return true;
+      current = dir.parentId;
+    }
+    return false;
+  }
+
+  async function handlePinDir(dir: AnalysisDir) {
+    try {
+      if (dir.pinned) await notebooksApi.unpinDir(dir.id);
+      else await notebooksApi.pinDir(dir.id);
+      await refreshTree();
+      toast.success(dir.pinned ? `项目「${dir.name}」已取消置顶` : `项目「${dir.name}」已置顶`);
+    } catch (error) {
+      toast.error(errMsg(error));
+    }
+  }
+
+  async function handleArchiveDir(dir: AnalysisDir) {
+    try {
+      await notebooksApi.archiveDir(dir.id);
+      await refreshTree();
+      toast.success(`项目「${dir.name}」已归档，项目内笔记只读`);
+    } catch (error) {
+      toast.error(errMsg(error));
+    }
+  }
+
+  async function handleUnarchiveDir(dir: AnalysisDir) {
+    try {
+      await notebooksApi.unarchiveDir(dir.id);
+      await refreshTree();
+      // 等树刷新后重取笔记，恢复可编辑状态。
+      if (notebook) {
+        const fresh = await notebooksApi.getNotebook(notebook.id);
+        setNotebook(fresh);
+        setSaveStatus("saved");
+      }
+      toast.success(`项目「${dir.name}」已解除归档，可继续编辑`);
+    } catch (error) {
+      toast.error(errMsg(error));
+    }
+  }
+
   const statusLabel =
     saveStatus === "saving" ? "保存中…" : saveStatus === "dirty" ? "编辑中…" : "已保存";
   const statusClass =
@@ -449,8 +688,29 @@ export default function NotebookWorkspace() {
         ? "border-slate-200 bg-slate-50 text-slate-500"
         : "border-emerald-200 bg-emerald-50 text-emerald-700";
 
+  const notebookLocked = notebook ? notebookArchived(notebook.dirId) : false;
+  /** 锁定当前笔记的归档项目（自身或最近的归档祖先），用于解除归档。 */
+  const lockedByDir = notebook
+    ? (dirPath(notebook.dirId)
+        .slice()
+        .reverse()
+        .find((dir) => dir.archived) ?? null)
+    : null;
+  const widthClass =
+    notebook?.widthMode === "wide"
+      ? "max-w-6xl"
+      : notebook?.widthMode === "full"
+        ? ""
+        : "max-w-4xl";
+  const widthOptions: { value: NotebookWidthMode; label: string }[] = [
+    { value: "default", label: "默认" },
+    { value: "wide", label: "较宽" },
+    { value: "full", label: "全宽" },
+  ];
+
   return (
-    <div className="flex h-[calc(100vh-7.5rem)] min-h-[520px] overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
+    <div className="flex min-h-0 flex-1 overflow-hidden bg-white">
+      {confirmDialog}
       <NotebookSidebar
         dirs={tree.dirs}
         notebooks={tree.notebooks}
@@ -475,6 +735,12 @@ export default function NotebookWorkspace() {
         onDeleteNotebook={deleteNotebookItem}
         onMoveDir={moveDir}
         onMoveNotebook={moveNotebookItem}
+        refreshSignal={treeVersion}
+        onRefreshTree={() => void refreshTree()}
+        onArchiveDir={(dir) => void handleArchiveDir(dir)}
+        onUnarchiveDir={(dir) => void handleUnarchiveDir(dir)}
+        onPinDir={(dir) => void handlePinDir(dir)}
+        onUnpinDir={(dir) => void handlePinDir(dir)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -514,10 +780,43 @@ export default function NotebookWorkspace() {
         {notebook ? (
           <>
             <div className="flex h-12 shrink-0 items-center gap-2 border-b border-slate-100 px-4">
-              <h1 className="truncate text-sm font-semibold text-slate-800">{notebook.name}</h1>
+              {titleEditing ? (
+                <input
+                  autoFocus
+                  value={titleDraft}
+                  onChange={(event) => setTitleDraft(event.target.value)}
+                  onBlur={commitTitleEdit}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      commitTitleEdit();
+                    } else if (event.key === "Escape") {
+                      setTitleEditing(false);
+                    }
+                  }}
+                  className="h-7 w-56 rounded border border-emerald-300 px-2 text-sm font-semibold text-slate-800 outline-none"
+                />
+              ) : (
+                <h1
+                  className="cursor-text truncate text-sm font-semibold text-slate-800"
+                  title="双击重命名笔记"
+                  onDoubleClick={startTitleEdit}
+                >
+                  {notebook.name}
+                </h1>
+              )}
               <Badge variant="outline" className={`text-[11px] ${statusClass}`}>
                 {statusLabel}
               </Badge>
+              {notebookLocked && (
+                <Badge
+                  variant="outline"
+                  className="border-slate-200 bg-slate-100 text-[11px] text-slate-500"
+                  title="项目已归档：笔记只读，仅可运行"
+                >
+                  已归档
+                </Badge>
+              )}
               <Select
                 value={notebook.kernel || "__default__"}
                 onValueChange={(value) =>
@@ -546,6 +845,26 @@ export default function NotebookWorkspace() {
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7 text-slate-500"
+                  title="笔记设置"
+                  onClick={() => void openSettings()}
+                >
+                  <Settings className="h-4 w-4" />
+                </Button>
+                {notebookLocked && lockedByDir && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 text-amber-600"
+                    title={`解除「${lockedByDir.name}」的归档以恢复编辑`}
+                    onClick={() => void handleUnarchiveDir(lockedByDir)}
+                  >
+                    <ArchiveRestore className="h-4 w-4" />
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-slate-500"
                   title="重新加载笔记"
                   onClick={async () => {
                     await flushSave();
@@ -569,7 +888,8 @@ export default function NotebookWorkspace() {
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7 text-emerald-600"
-                  title="保存版本"
+                  title={notebookLocked ? "项目已归档，不可保存版本" : "保存版本"}
+                  disabled={notebookLocked}
                   onClick={saveVersion}
                 >
                   <Save className="h-4 w-4" />
@@ -578,7 +898,7 @@ export default function NotebookWorkspace() {
             </div>
 
             <div className="flex-1 overflow-y-auto bg-slate-50/50 px-6 py-3">
-              <div className="mx-auto max-w-4xl">
+              <div className={`mx-auto ${widthClass}`}>
                 {notebook.cells.map((cell, index) => (
                   <CellView
                     key={cell.id}
@@ -586,15 +906,19 @@ export default function NotebookWorkspace() {
                     index={index}
                     total={notebook.cells.length}
                     running={runningId === cell.id}
-                    showInsert={index > 0}
                     dataSources={dataSources}
-                    author={user?.name || user?.username || "我"}
+                    currentUser={user?.name || user?.username || "我"}
+                    locked={notebookLocked}
                     onChange={(patch) => patchCell(cell.id, patch)}
                     onInsert={insertCell}
                     onDelete={removeCell}
-                    onMove={shiftCell}
+                    onDuplicate={duplicateCell}
+                    onReorder={reorderCell}
                     onRun={() => runCell(cell.id)}
                     onAddComment={(content) => addComment(cell.id, content)}
+                    onUpdateComment={(commentId, content) =>
+                      updateComment(cell.id, commentId, content)
+                    }
                     onDeleteComment={(commentId) => deleteComment(cell.id, commentId)}
                   />
                 ))}
@@ -605,10 +929,95 @@ export default function NotebookWorkspace() {
           <div className="flex flex-1 flex-col items-center justify-center gap-2 text-slate-400">
             <ChartNoAxesCombined className="h-10 w-10 text-emerald-200" />
             <p className="text-sm font-medium text-slate-500">选择一个笔记开始分析</p>
-            <p className="text-xs">或从左侧目录栏新建目录与笔记</p>
+            <p className="text-xs">或从左侧项目栏新建项目与笔记</p>
           </div>
         )}
       </div>
+
+      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>笔记设置</DialogTitle>
+            <DialogDescription>
+              设置笔记宽度与默认数据源；SQL 单元可单独选择数据源，否则使用这里的默认值。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-1">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-600">笔记宽度</label>
+              <Select
+                value={settingsDraft.widthMode}
+                disabled={notebookLocked || settingsBusy}
+                onValueChange={(value) =>
+                  setSettingsDraft((draft) => ({
+                    ...draft,
+                    widthMode: value as NotebookWidthMode,
+                  }))
+                }
+              >
+                <SelectTrigger className="h-8 w-full text-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {widthOptions.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-600">默认数据源</label>
+              <Select
+                value={String(settingsDraft.defaultDataSourceId)}
+                disabled={notebookLocked || settingsBusy}
+                onValueChange={(value) =>
+                  setSettingsDraft((draft) => ({
+                    ...draft,
+                    defaultDataSourceId: Number(value),
+                  }))
+                }
+              >
+                <SelectTrigger className="h-8 w-full text-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="max-h-64 overflow-y-auto">
+                  <SelectItem value="0">不指定</SelectItem>
+                  {dataSources.map((source) => (
+                    <SelectItem key={source.id} value={String(source.id)}>
+                      <span className="flex items-center gap-1.5">
+                        <DataSourceIcon type={source.type} className="size-3.5" />
+                        {source.name}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            {notebookLocked && (
+              <p className="text-xs text-amber-600">项目已归档，解除归档后才能修改设置。</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={settingsBusy}
+              onClick={() => setSettingsOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              disabled={notebookLocked || settingsBusy}
+              onClick={() => void saveSettings()}
+            >
+              {settingsBusy ? "保存中…" : "保存"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={versionsOpen} onOpenChange={setVersionsOpen}>
         <DialogContent className="max-w-lg">
@@ -638,6 +1047,8 @@ export default function NotebookWorkspace() {
                       variant="outline"
                       size="sm"
                       className="h-6 px-2 text-xs"
+                      disabled={notebookLocked}
+                      title={notebookLocked ? "项目已归档，不可恢复版本" : undefined}
                       onClick={() => restoreVersion(version.version)}
                     >
                       恢复

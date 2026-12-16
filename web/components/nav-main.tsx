@@ -104,14 +104,23 @@ export function NavMain({ items }: { items: NavItem[] }) {
               title={collapsed ? item.title : undefined}
               aria-expanded={!collapsed && item.children?.length ? isOpen : undefined}
               className={cn(
-                // Keep a fixed square hit area in icon mode so the glyph never
-                // gets squeezed by the flex text/chevron that is no longer there.
-                collapsed && "size-9 justify-center p-0",
-                isOpen && "font-medium text-sidebar-foreground",
-                isActiveParent && collapsed && "text-sidebar-primary"
+                // In icon mode fill the rail width and center the glyph so it
+                // sits in the middle of the collapsed sidebar, not off to the right.
+                collapsed && "w-full justify-center px-0",
+                isOpen && "font-medium text-sidebar-foreground"
               )}
             >
-              {Icon ? <Icon className="size-4 shrink-0" /> : null}
+              {Icon ? (
+                <Icon
+                  className={cn(
+                    "size-4 shrink-0",
+                    // In icon mode, mark the parent of the current route with the
+                    // primary color. Set it on the glyph itself so it wins over
+                    // the button's data-[active=true] text color.
+                    isActiveParent && collapsed && "text-sidebar-primary"
+                  )}
+                />
+              ) : null}
               {!collapsed ? (
                 <span className="min-w-0 flex-1 truncate text-left">
                   {item.title}

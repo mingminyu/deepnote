@@ -5,18 +5,26 @@ import dynamic from "next/dynamic";
 import {
   ArrowDown,
   ArrowUp,
-  Braces,
-  Database,
+  Copy,
+  Eraser,
+  GripVertical,
   Loader2,
   MessageSquare,
+  MoreHorizontal,
+  Pencil,
   Play,
   Plus,
-  Send,
   Trash2,
 } from "lucide-react";
 
+import { DataSourceIcon } from "@/components/data-source-icon";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Select,
   SelectContent,
@@ -31,6 +39,7 @@ import type {
   SqlResult,
 } from "@/lib/notebooks";
 import type { DataSourceOption } from "@/lib/data-sources";
+import { LanguageIcon } from "@/components/language-icon";
 
 const NotebookCodeEditor = dynamic(() => import("./notebook-code-editor"), {
   ssr: false,
@@ -44,16 +53,65 @@ interface CellProps {
   index: number;
   total: number;
   running: boolean;
-  showInsert: boolean;
   dataSources: DataSourceOption[];
-  author: string;
+  currentUser: string;
+  /** 项目归档时锁定编辑：仅可运行与评论。 */
+  locked?: boolean;
   onChange: (patch: Partial<NotebookCell>) => void;
   onInsert: (index: number) => void;
   onDelete: (index: number) => void;
-  onMove: (index: number, direction: -1 | 1) => void;
+  onDuplicate: (index: number) => void;
+  onReorder: (from: number, to: number) => void;
   onRun: () => void;
   onAddComment: (content: string) => void;
+  onUpdateComment: (commentId: string, content: string) => void;
   onDeleteComment: (commentId: string) => void;
+}
+
+const DRAG_MIME = "application/x-deepnote-cell";
+
+function timeAgo(value: string): string {
+  const time = new Date(value).getTime();
+  if (Number.isNaN(time)) return value;
+  const minutes = Math.floor((Date.now() - time) / 60000);
+  if (minutes < 1) return "刚刚";
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} 天前`;
+  return new Date(time).toLocaleDateString("zh-CN");
+}
+
+const AVATAR_COLORS = [
+  "bg-emerald-500",
+  "bg-sky-500",
+  "bg-violet-500",
+  "bg-amber-500",
+  "bg-rose-500",
+  "bg-teal-500",
+];
+
+function Avatar({ name }: { name: string }) {
+  const color =
+    AVATAR_COLORS[
+      Math.abs(
+        [...name].reduce((acc, ch) => acc + ch.charCodeAt(0), 0)
+      ) % AVATAR_COLORS.length
+    ];
+  return (
+    <span
+      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-medium text-white ${color}`}
+    >
+      {name.slice(0, 1).toUpperCase()}
+    </span>
+  );
+}
+
+function formatDuration(ms?: number): string {
+  if (ms == null || Number.isNaN(ms)) return "—";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${Math.round(ms)} ms`;
 }
 
 function SqlResultView({ result }: { result: SqlResult }) {
@@ -64,7 +122,7 @@ function SqlResultView({ result }: { result: SqlResult }) {
           <>
             <span className="font-medium text-emerald-700">执行成功</span>
             <span>返回 {result.row_count} 行{result.truncated ? "（仅展示前 1000 行）" : ""}</span>
-            <span>语句耗时 {result.elapsed_ms} ms</span>
+            <span>时长 {formatDuration(result.elapsed_ms)}</span>
             <span>运行时间 {result.finished_at}</span>
             <span>EXPLAIN {result.explain_ok ? "预检通过" : "未启用"}</span>
             {result.retries > 0 && <span className="text-amber-600">重试 {result.retries} 次</span>}
@@ -114,255 +172,474 @@ function SqlResultView({ result }: { result: SqlResult }) {
   );
 }
 
+function CommentPanel({
+  comments,
+  currentUser,
+  panelRef,
+  onAdd,
+  onUpdate,
+  onDelete,
+}: {
+  comments: CellComment[];
+  currentUser: string;
+  panelRef: React.Ref<HTMLDivElement>;
+  onAdd: (content: string) => void;
+  onUpdate: (commentId: string, content: string) => void;
+  onDelete: (commentId: string) => void;
+}) {
+  const [draft, setDraft] = React.useState("");
+  const [editingId, setEditingId] = React.useState<string | null>(null);
+  const [editDraft, setEditDraft] = React.useState("");
+
+  function submit() {
+    const content = draft.trim();
+    if (!content) return;
+    onAdd(content);
+    setDraft("");
+  }
+
+  return (
+    <div
+      ref={panelRef}
+      className="absolute right-2 top-7 z-40 w-[340px] rounded-lg border border-slate-200 bg-white shadow-lg"
+    >
+      <div className="max-h-72 space-y-3 overflow-y-auto px-3 py-3">
+        {comments.length === 0 && (
+          <p className="py-2 text-center text-xs text-slate-400">暂无评论，写下第一条结论吧</p>
+        )}
+        {comments.map((comment) => (
+          <div key={comment.id} className="flex items-start gap-2">
+            <Avatar name={comment.author} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="font-semibold text-slate-700">
+                  {comment.author}
+                  {comment.author === currentUser && (
+                    <span className="font-normal text-slate-400">（我）</span>
+                  )}
+                </span>
+                <span className="text-[10px] text-slate-400">{timeAgo(comment.createdAt)}</span>
+                <span className="ml-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    title="编辑评论"
+                    className="text-slate-400 hover:text-emerald-600"
+                    onClick={() => {
+                      setEditingId(comment.id);
+                      setEditDraft(comment.content);
+                    }}
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    title="删除评论"
+                    className="text-slate-400 hover:text-rose-600"
+                    onClick={() => onDelete(comment.id)}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </span>
+              </div>
+              {editingId === comment.id ? (
+                <div className="mt-1 flex items-center gap-1">
+                  <input
+                    autoFocus
+                    value={editDraft}
+                    onChange={(event) => setEditDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        const content = editDraft.trim();
+                        if (content) onUpdate(comment.id, content);
+                        setEditingId(null);
+                      } else if (event.key === "Escape") {
+                        setEditingId(null);
+                      }
+                    }}
+                    className="h-7 w-full rounded border border-emerald-300 px-2 text-xs outline-none"
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 shrink-0 px-2 text-xs"
+                    onClick={() => {
+                      const content = editDraft.trim();
+                      if (content) onUpdate(comment.id, content);
+                      setEditingId(null);
+                    }}
+                  >
+                    保存
+                  </Button>
+                </div>
+              ) : (
+                <p className="mt-0.5 whitespace-pre-wrap break-words text-xs text-slate-700">
+                  {comment.content}
+                </p>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="border-t border-slate-100 px-3 py-2">
+        <div className="flex items-center gap-2 rounded-lg border border-slate-200 px-2 py-1.5 focus-within:border-emerald-400">
+          <input
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                submit();
+              }
+            }}
+            placeholder="添加评论"
+            className="h-6 flex-1 bg-transparent text-xs outline-none placeholder:text-slate-400"
+          />
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-6 w-6 shrink-0 rounded-full bg-slate-100 text-slate-500 hover:bg-emerald-100 hover:text-emerald-600"
+            title="发送评论"
+            disabled={!draft.trim()}
+            onClick={submit}
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function InsertDivider({
+  onInsert,
+  hidden,
+}: {
+  onInsert: () => void;
+  hidden?: boolean;
+}) {
+  return (
+    <div
+      className={`group/div relative flex h-5 cursor-pointer items-center justify-center ${
+        hidden ? "invisible" : ""
+      }`}
+      onClick={onInsert}
+      title="在此添加单元"
+    >
+      <div className="absolute inset-x-1 top-1/2 h-px -translate-y-1/2 bg-transparent transition-colors group-hover/div:bg-emerald-300" />
+      <span className="z-10 hidden h-5 w-5 items-center justify-center rounded-full border border-emerald-300 bg-white text-emerald-600 shadow-sm group-hover/div:flex">
+        <Plus className="h-3 w-3" />
+      </span>
+    </div>
+  );
+}
+
 export function NotebookCell({
   cell,
   index,
   total,
   running,
-  showInsert,
   dataSources,
-  author,
+  currentUser,
+  locked = false,
   onChange,
   onInsert,
   onDelete,
-  onMove,
+  onDuplicate,
+  onReorder,
   onRun,
   onAddComment,
+  onUpdateComment,
   onDeleteComment,
 }: CellProps) {
   const [editing, setEditing] = React.useState(false);
   const [commentsOpen, setCommentsOpen] = React.useState(false);
-  const [draft, setDraft] = React.useState("");
+  const [dragOver, setDragOver] = React.useState(false);
+  const [dragging, setDragging] = React.useState(false);
+  const panelRef = React.useRef<HTMLDivElement | null>(null);
+  const commentBtnRef = React.useRef<HTMLButtonElement | null>(null);
 
-  function submitComment() {
-    const content = draft.trim();
-    if (!content) return;
-    onAddComment(content);
-    setDraft("");
+  React.useEffect(() => {
+    if (!commentsOpen) return;
+    function onMouseDown(event: MouseEvent) {
+      const target = event.target as Node;
+      if (panelRef.current?.contains(target)) return;
+      if (commentBtnRef.current?.contains(target)) return;
+      setCommentsOpen(false);
+    }
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [commentsOpen]);
+
+  function handleDragStart(event: React.DragEvent) {
+    event.dataTransfer.setData(DRAG_MIME, String(index));
+    event.dataTransfer.effectAllowed = "move";
+    setDragging(true);
   }
 
+  function handleDragOver(event: React.DragEvent) {
+    if (!event.dataTransfer.types.includes(DRAG_MIME)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    setDragOver(true);
+  }
+
+  function handleDrop(event: React.DragEvent) {
+    if (!event.dataTransfer.types.includes(DRAG_MIME)) return;
+    event.preventDefault();
+    setDragOver(false);
+    const from = Number(event.dataTransfer.getData(DRAG_MIME));
+    if (Number.isNaN(from) || from === index) return;
+    onReorder(from, index);
+  }
+
+  const toolbarVisible =
+    "opacity-0 group-hover:opacity-100 focus-within:opacity-100" +
+    (running || dragging || commentsOpen ? " !opacity-100" : "");
+
   return (
-    <div onKeyDownCapture={(event) => {
-      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-        event.preventDefault();
-        event.stopPropagation();
-        onRun();
-      }
-    }}>
-      {showInsert && (
-        <div className="relative h-3">
-          <button
-            type="button"
-            title="在上方插入单元"
-            onClick={() => onInsert(index)}
-            className="absolute left-1/2 top-0 z-10 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-slate-300 bg-white text-slate-500 shadow-sm hover:border-emerald-400 hover:text-emerald-600"
+    <div
+      onKeyDownCapture={(event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          onRun();
+        }
+      }}
+    >
+      {index === 0 && <InsertDivider onInsert={() => onInsert(0)} hidden={locked} />}
+
+      <div
+        className={`group relative rounded-lg transition-shadow ${
+          dragOver ? "ring-2 ring-emerald-300" : ""
+        }`}
+        onDragOver={handleDragOver}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={handleDrop}
+      >
+        {/* 外侧拖动把手：悬停显示，支持上下拖动排序 */}
+        {!locked && (
+          <div
+            draggable
+            onDragStart={handleDragStart}
+            onDragEnd={() => setDragging(false)}
+            title="拖动调整单元顺序"
+            className={`absolute -left-7 top-2 z-20 hidden h-7 w-6 cursor-grab items-center justify-center rounded text-slate-300 hover:text-slate-500 active:cursor-grabbing md:flex ${toolbarVisible}`}
           >
-            <Plus className="h-3 w-3" />
+            <GripVertical className="h-4 w-4" />
+          </div>
+        )}
+
+        {/* 评论按钮：已有评论时常驻显示（蓝点标记），点击展开评论详情 */}
+        <div
+          className={`absolute -top-3.5 right-3 z-40 ${
+            cell.comments.length > 0 ? "" : toolbarVisible
+          }`}
+        >
+          <button
+            ref={commentBtnRef}
+            type="button"
+            title={cell.comments.length > 0 ? `查看 ${cell.comments.length} 条评论` : "评论"}
+            className="relative flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 shadow-md transition-colors hover:bg-slate-50"
+            onClick={() => setCommentsOpen((value) => !value)}
+          >
+            <MessageSquare className="h-4 w-4" />
+            {cell.comments.length > 0 && (
+              <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-blue-500 ring-2 ring-white" />
+            )}
           </button>
         </div>
-      )}
 
-      <div className="group rounded-lg border border-slate-200 bg-white shadow-sm transition-colors focus-within:border-emerald-300">
-        <div className="flex items-center gap-2 px-3 py-1.5">
-          {cell.language === "python" ? (
-            <Braces className="h-4 w-4 text-violet-500" />
-          ) : (
-            <Database className="h-4 w-4 text-sky-500" />
-          )}
-          <Select
-            value={cell.language}
-            onValueChange={(value) => onChange({ language: value as CellLanguage })}
+        {/* 悬浮工具条：运行 / 上移 / 下移 / 删除 / 更多 */}
+        <div
+          className={`absolute -top-3.5 right-14 z-30 flex items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 py-0.5 shadow-md ${toolbarVisible}`}
+        >
+          <span className="px-0.5 text-[10px] tabular-nums text-slate-400">
+            {cell.executionCount ? `[${cell.executionCount}]` : ""}
+          </span>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 text-emerald-600 hover:bg-emerald-50"
+            title="运行单元 (⌘/Ctrl+Enter)"
+            disabled={running}
+            onClick={onRun}
           >
-            <SelectTrigger className="h-7 w-[92px] border-slate-200 text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="python">Python</SelectItem>
-              <SelectItem value="sql">SQL</SelectItem>
-            </SelectContent>
-          </Select>
-          {cell.language === "sql" && (
+            {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+          </Button>
+          {!locked && (
             <>
-              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
-                <Checkbox
-                  checked={cell.explain}
-                  onCheckedChange={(checked) => onChange({ explain: Boolean(checked) })}
-                  className="h-3.5 w-3.5"
-                />
-                EXPLAIN 预检
-              </label>
-              <Select
-                value={cell.dataSourceId ? String(cell.dataSourceId) : "0"}
-                onValueChange={(value) => onChange({ dataSourceId: Number(value) })}
-              >
-                <SelectTrigger className="h-7 w-[150px] border-slate-200 text-xs">
-                  <SelectValue placeholder="选择数据源" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="0">选择数据源</SelectItem>
-                  {dataSources.map((source) => (
-                    <SelectItem key={source.id} value={String(source.id)}>
-                      {source.name} · {source.type.toUpperCase()}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </>
-          )}
-          <div className="ml-auto flex items-center gap-0.5">
-            <span className="mr-1 text-[11px] text-slate-400">
-              {cell.executionCount ? `[${cell.executionCount}]` : ""}
-            </span>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7 text-emerald-600 hover:bg-emerald-50"
-              title="运行单元 (⌘/Ctrl+Enter)"
-              disabled={running}
-              onClick={onRun}
-            >
-              {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-            </Button>
-            <div className="hidden items-center group-hover:flex">
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-7 w-7 text-slate-400"
+                className="h-7 w-7 text-slate-500 hover:bg-slate-100"
                 title="上移单元"
                 disabled={index === 0}
-                onClick={() => onMove(index, -1)}
+                onClick={() => onReorder(index, index - 1)}
               >
                 <ArrowUp className="h-3.5 w-3.5" />
               </Button>
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-7 w-7 text-slate-400"
+                className="h-7 w-7 text-slate-500 hover:bg-slate-100"
                 title="下移单元"
                 disabled={index === total - 1}
-                onClick={() => onMove(index, 1)}
+                onClick={() => onReorder(index, index + 1)}
               >
                 <ArrowDown className="h-3.5 w-3.5" />
               </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 text-slate-400 hover:text-rose-600"
-                title="删除单元"
-                onClick={() => onDelete(index)}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        <div
-          className="cursor-text border-t border-slate-100 px-1 py-1"
-          onClick={() => setEditing(true)}
-        >
-          <NotebookCodeEditor
-            value={cell.source}
-            language={cell.language}
-            editable={editing}
-            onChange={(value) => onChange({ source: value })}
-            onFocus={() => setEditing(true)}
-          />
-        </div>
-
-        {cell.language === "python" && cell.outputs.length > 0 && (
-          <div className="max-h-80 overflow-auto border-t border-slate-100 bg-slate-50/70 px-3 py-2 font-mono text-xs">
-            {cell.outputs.map((output, i) =>
-              output.output_type === "error" ? (
-                <pre key={i} className="whitespace-pre-wrap text-rose-600">
-                  {output.ename}: {output.evalue}
-                  {output.traceback ? `\n${output.traceback}` : ""}
-                </pre>
-              ) : (
-                <pre
-                  key={i}
-                  className={`whitespace-pre-wrap ${
-                    output.name === "stderr" ? "text-amber-700" : "text-slate-700"
-                  }`}
-                >
-                  {output.text}
-                </pre>
-              )
-            )}
-          </div>
-        )}
-        {cell.language === "sql" && cell.sqlResult && (
-          <SqlResultView result={cell.sqlResult} />
-        )}
-
-        <div className="border-t border-slate-100 px-3 py-1">
-          <button
-            type="button"
-            onClick={() => setCommentsOpen((value) => !value)}
-            className="flex items-center gap-1 text-[11px] text-slate-500 hover:text-emerald-600"
-          >
-            <MessageSquare className="h-3 w-3" /> 评论 ({cell.comments.length})
-          </button>
-          {commentsOpen && (
-            <div className="space-y-2 py-1.5">
-              {cell.comments.map((comment: CellComment) => (
-                <div key={comment.id} className="flex items-start gap-2 text-xs">
-                  <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-600">
-                    {comment.author}
-                  </span>
-                  <span className="flex-1 whitespace-pre-wrap text-slate-700">{comment.content}</span>
-                  <span className="text-[10px] text-slate-400">{comment.createdAt}</span>
-                  <button
-                    type="button"
-                    title="删除评论"
-                    onClick={() => onDeleteComment(comment.id)}
-                    className="text-slate-400 hover:text-rose-600"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                </div>
-              ))}
-              <div className="flex items-center gap-1.5">
-                <input
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      submitComment();
-                    }
-                  }}
-                  placeholder="记录结论或协作上下文…"
-                  className="h-7 flex-1 rounded border border-slate-200 px-2 text-xs outline-none focus:border-emerald-400"
-                />
+            </>
+          )}
+          {!locked && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 text-slate-500 hover:bg-rose-50 hover:text-rose-600"
+              title="删除单元"
+              onClick={() => onDelete(index)}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          )}
+          {!locked && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-7 w-7 text-emerald-600"
-                  title="发送评论"
-                  disabled={!draft.trim()}
-                  onClick={submitComment}
+                  className="h-7 w-7 text-slate-500 hover:bg-slate-100"
+                  title="更多"
                 >
-                  <Send className="h-3.5 w-3.5" />
+                  <MoreHorizontal className="h-4 w-4" />
                 </Button>
-              </div>
-            </div>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="text-xs">
+                <DropdownMenuItem onClick={() => onDuplicate(index)}>
+                  <Copy className="h-3.5 w-3.5" /> 复制单元
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onClick={() =>
+                    onChange({
+                      outputs: [],
+                      sqlResult: null,
+                      executionCount: null,
+                    })
+                  }
+                >
+                  <Eraser className="h-3.5 w-3.5" /> 清空输出
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           )}
         </div>
+
+        {/* 单元主体 */}
+        <div className="rounded-lg border border-slate-200 bg-white shadow-sm transition-colors focus-within:border-emerald-300">
+          <div className="flex items-center gap-2 px-3 py-1.5">
+            <LanguageIcon language={cell.language} />
+            <Select
+              value={cell.language}
+              disabled={locked}
+              onValueChange={(value) => onChange({ language: value as CellLanguage })}
+            >
+              <SelectTrigger className="h-7 w-[88px] border-slate-200 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="python">Python</SelectItem>
+                <SelectItem value="sql">SQL</SelectItem>
+              </SelectContent>
+            </Select>
+            {cell.language === "sql" && (
+              <Select
+                value={cell.dataSourceId ? String(cell.dataSourceId) : "0"}
+                disabled={locked}
+                onValueChange={(value) => onChange({ dataSourceId: Number(value) })}
+              >
+                <SelectTrigger className="h-7 w-[170px] border-slate-200 text-xs">
+                  <SelectValue placeholder="选择数据源" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="0">默认数据源</SelectItem>
+                  {dataSources.map((source) => (
+                    <SelectItem key={source.id} value={String(source.id)}>
+                      <span className="flex items-center gap-1.5">
+                        <DataSourceIcon type={source.type} className="size-3.5" />
+                        <span>{source.name}</span>
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            {locked && (
+              <span className="ml-auto rounded bg-slate-100 px-1.5 text-[10px] text-slate-400">
+                已归档 · 只读
+              </span>
+            )}
+          </div>
+
+          <div
+            className="cursor-text border-t border-slate-100 px-1 py-1"
+            onClick={() => {
+              if (!locked) setEditing(true);
+            }}
+          >
+            <NotebookCodeEditor
+              value={cell.source}
+              language={cell.language}
+              editable={editing && !locked}
+              onChange={(value) => onChange({ source: value })}
+              onFocus={() => {
+                if (!locked) setEditing(true);
+              }}
+            />
+          </div>
+
+          {cell.language === "python" && cell.outputs.length > 0 && (
+            <div className="max-h-80 overflow-auto border-t border-slate-100 bg-slate-50/70 px-3 py-2 font-mono text-xs">
+              {cell.startedAt && (
+                <div className="mb-1 flex flex-wrap gap-x-3 gap-y-0.5 font-sans text-[11px] text-slate-500">
+                  <span>运行时间 {cell.startedAt}</span>
+                  <span>时长 {formatDuration(cell.durationMs)}</span>
+                </div>
+              )}
+              {cell.outputs.map((output, i) =>
+                output.output_type === "error" ? (
+                  <pre key={i} className="whitespace-pre-wrap text-rose-600">
+                    {output.ename}: {output.evalue}
+                    {output.traceback ? `\n${output.traceback}` : ""}
+                  </pre>
+                ) : (
+                  <pre
+                    key={i}
+                    className={`whitespace-pre-wrap ${
+                      output.name === "stderr" ? "text-amber-700" : "text-slate-700"
+                    }`}
+                  >
+                    {output.text}
+                  </pre>
+                )
+              )}
+            </div>
+          )}
+          {cell.language === "sql" && cell.sqlResult && <SqlResultView result={cell.sqlResult} />}
+        </div>
+
+        {commentsOpen && (
+          <CommentPanel
+            comments={cell.comments}
+            currentUser={currentUser}
+            panelRef={panelRef}
+            onAdd={onAddComment}
+            onUpdate={onUpdateComment}
+            onDelete={onDeleteComment}
+          />
+        )}
       </div>
 
-      {index === total - 1 && (
-        <div className="relative h-3">
-          <button
-            type="button"
-            title="在下方插入单元"
-            onClick={() => onInsert(index + 1)}
-            className="absolute left-1/2 top-0 z-10 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-slate-300 bg-white text-slate-500 shadow-sm hover:border-emerald-400 hover:text-emerald-600"
-          >
-            <Plus className="h-3 w-3" />
-          </button>
-        </div>
-      )}
+      <InsertDivider onInsert={() => onInsert(index + 1)} hidden={locked} />
     </div>
   );
 }

@@ -113,9 +113,11 @@ CREATE TABLE IF NOT EXISTS analysis_dirs (
     parent_id   INTEGER NOT NULL DEFAULT 0,
     name        TEXT NOT NULL,
     sort_order  INTEGER NOT NULL DEFAULT 0,
+    archived    INTEGER NOT NULL DEFAULT 0,
+    pinned      INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
-    UNIQUE (owner_id, parent_id, name)
+    deleted_at  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS analysis_notebooks (
@@ -126,9 +128,11 @@ CREATE TABLE IF NOT EXISTS analysis_notebooks (
     kernel      TEXT NOT NULL DEFAULT '',
     cells       TEXT NOT NULL DEFAULT '[]',
     sort_order  INTEGER NOT NULL DEFAULT 0,
+    width_mode  TEXT NOT NULL DEFAULT 'default',
+    default_data_source_id INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
-    UNIQUE (owner_id, dir_id, name)
+    deleted_at  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS analysis_versions (
@@ -145,6 +149,19 @@ CREATE TABLE IF NOT EXISTS analysis_versions (
 CREATE INDEX IF NOT EXISTS idx_analysis_dirs_owner ON analysis_dirs(owner_id);
 CREATE INDEX IF NOT EXISTS idx_analysis_notebooks_owner ON analysis_notebooks(owner_id);
 CREATE INDEX IF NOT EXISTS idx_analysis_versions_notebook ON analysis_versions(notebook_id);
+"""
+
+# Sibling-name uniqueness applies to *live* rows only so items sitting in the
+# trash release their names. Created in init_db AFTER the analysis tables have
+# been migrated to the deleted_at shape — old tables lack the column, so these
+# statements must not run inside SCHEMA.
+ANALYSIS_TRASH_INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS uq_analysis_dirs_sibling
+    ON analysis_dirs(owner_id, parent_id, name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_analysis_notebooks_sibling
+    ON analysis_notebooks(owner_id, dir_id, name) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_analysis_dirs_deleted ON analysis_dirs(deleted_at);
+CREATE INDEX IF NOT EXISTS idx_analysis_notebooks_deleted ON analysis_notebooks(deleted_at);
 """
 
 
@@ -200,6 +217,69 @@ def init_db() -> None:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_data_sources_owner ON data_sources(owner_id)"
+            )
+
+        # Analysis workspace: migrate to the trash-enabled schema (deleted_at
+        # column + partial sibling-name unique index). Old tables carry a
+        # table-level UNIQUE which would block reusing the name of an item
+        # sitting in the trash, so they must be rebuilt with data intact.
+        for table, legacy_unique in (
+            ("analysis_dirs", "UNIQUE (owner_id, parent_id, name)"),
+            ("analysis_notebooks", "UNIQUE (owner_id, dir_id, name)"),
+        ):
+            definition = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table,),
+            ).fetchone()
+            if definition is None:
+                continue  # fresh database; SCHEMA already created the new shape
+            sql = (definition["sql"] or "")
+            if "deleted_at" in sql and legacy_unique not in sql:
+                continue  # already on the trash-enabled definition
+            conn.execute(f"ALTER TABLE {table} RENAME TO {table}_legacy")
+            conn.execute(_table_sql(table))
+            conn.execute(
+                f"INSERT INTO {table} "
+                f"(id, owner_id, {'parent_id' if table == 'analysis_dirs' else 'dir_id'}, "
+                "name, sort_order, created_at, updated_at, deleted_at) "
+                f"SELECT id, owner_id, "
+                f"{'parent_id' if table == 'analysis_dirs' else 'dir_id'}, "
+                "name, sort_order, created_at, updated_at, NULL "
+                f"FROM {table}_legacy"
+            )
+            conn.execute(f"DROP TABLE {table}_legacy")
+
+        # Safe now: both fresh and migrated analysis tables carry deleted_at.
+        conn.executescript(ANALYSIS_TRASH_INDEXES)
+
+        # Additive migrations for analysis tables created before archiving and
+        # per-notebook display settings existed (simple ADD COLUMN — no rebuild
+        # needed since none of these columns participate in constraints).
+        dir_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(analysis_dirs)").fetchall()
+        }
+        if "archived" not in dir_columns:
+            conn.execute(
+                "ALTER TABLE analysis_dirs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+            )
+        if "pinned" not in dir_columns:
+            conn.execute(
+                "ALTER TABLE analysis_dirs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
+            )
+        nb_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(analysis_notebooks)").fetchall()
+        }
+        if "width_mode" not in nb_columns:
+            conn.execute(
+                "ALTER TABLE analysis_notebooks "
+                "ADD COLUMN width_mode TEXT NOT NULL DEFAULT 'default'"
+            )
+        if "default_data_source_id" not in nb_columns:
+            conn.execute(
+                "ALTER TABLE analysis_notebooks "
+                "ADD COLUMN default_data_source_id INTEGER NOT NULL DEFAULT 0"
             )
 
         for code, name, description in (

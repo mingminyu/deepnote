@@ -1,11 +1,17 @@
 import { api } from "@/lib/api";
 import type { DataSourceOption } from "@/lib/data-sources";
 
+export function errMsg(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export interface AnalysisDir {
   id: number;
   parentId: number;
   name: string;
   sortOrder: number;
+  archived: boolean;
+  pinned: boolean;
 }
 
 export interface NotebookMeta {
@@ -58,13 +64,20 @@ export interface NotebookCell {
   executionCount: number | null;
   sqlResult?: SqlResult | null;
   comments: CellComment[];
+  startedAt?: string;
+  durationMs?: number;
 }
+
+/** 笔记内容宽度档位。 */
+export type NotebookWidthMode = "default" | "wide" | "full";
 
 export interface NotebookDetail {
   id: number;
   dirId: number;
   name: string;
   kernel: string;
+  widthMode: NotebookWidthMode;
+  defaultDataSourceId: number;
   cells: NotebookCell[];
   createdAt: string;
   updatedAt: string;
@@ -73,6 +86,25 @@ export interface NotebookDetail {
 export interface TreePayload {
   dirs: AnalysisDir[];
   notebooks: NotebookMeta[];
+}
+
+export interface TrashDir {
+  id: number;
+  parentId: number;
+  name: string;
+  deletedAt: string;
+}
+
+export interface TrashNotebook {
+  id: number;
+  dirId: number;
+  name: string;
+  deletedAt: string;
+}
+
+export interface TrashPayload {
+  dirs: TrashDir[];
+  notebooks: TrashNotebook[];
 }
 
 export interface KernelOption {
@@ -93,12 +125,17 @@ export interface NotebookSavePayload {
   name: string;
   kernel: string;
   cells: NotebookCell[];
+  width_mode?: NotebookWidthMode;
+  default_data_source_id?: number;
 }
 
 export interface PythonRunResult {
   ok: boolean;
   execution_count: number;
   outputs: CellOutput[];
+  started_at?: string;
+  finished_at?: string;
+  duration_ms?: number;
 }
 
 export function newCell(language: CellLanguage = "python"): NotebookCell {
@@ -148,6 +185,22 @@ export function deleteDir(id: number) {
   return api<void>(`/api/notebooks/dirs/${id}`, { method: "DELETE" });
 }
 
+export function archiveDir(id: number) {
+  return api<void>(`/api/notebooks/dirs/${id}/archive`, { method: "POST" });
+}
+
+export function unarchiveDir(id: number) {
+  return api<void>(`/api/notebooks/dirs/${id}/unarchive`, { method: "POST" });
+}
+
+export function pinDir(id: number) {
+  return api<void>(`/api/notebooks/dirs/${id}/pin`, { method: "POST" });
+}
+
+export function unpinDir(id: number) {
+  return api<void>(`/api/notebooks/dirs/${id}/unpin`, { method: "POST" });
+}
+
 export function createNotebook(dirId = 0, name = "未命名笔记") {
   return api<NotebookDetail>("/api/notebooks", {
     method: "POST",
@@ -157,6 +210,30 @@ export function createNotebook(dirId = 0, name = "未命名笔记") {
 
 export function deleteNotebook(id: number) {
   return api<void>(`/api/notebooks/${id}`, { method: "DELETE" });
+}
+
+export function getTrash() {
+  return api<TrashPayload>("/api/notebooks/trash");
+}
+
+export function restoreNotebook(id: number) {
+  return api<NotebookDetail>(`/api/notebooks/${id}/restore`, { method: "POST" });
+}
+
+export function restoreDir(id: number) {
+  return api<void>(`/api/notebooks/dirs/${id}/restore`, { method: "POST" });
+}
+
+export function purgeNotebook(id: number) {
+  return api<void>(`/api/notebooks/${id}/purge`, { method: "DELETE" });
+}
+
+export function purgeDir(id: number) {
+  return api<void>(`/api/notebooks/dirs/${id}/purge`, { method: "DELETE" });
+}
+
+export function emptyTrash() {
+  return api<void>("/api/notebooks/trash", { method: "DELETE" });
 }
 
 export function moveNotebook(id: number, dirId: number) {
