@@ -33,11 +33,14 @@ import { useSession } from "@/lib/auth";
 import type { DataSourceOption } from "@/lib/data-sources";
 import * as notebooksApi from "@/lib/notebooks";
 import {
+  DEFAULT_NOTEBOOK_FONT_SIZE,
+  NOTEBOOK_FONT_SIZES,
   errMsg,
   type AnalysisDir,
   type KernelOption,
   type NotebookCell,
   type NotebookDetail,
+  type NotebookFontSize,
   type NotebookMeta,
   type NotebookVersion,
   type NotebookWidthMode,
@@ -52,7 +55,7 @@ import { DataSourceIcon } from "@/components/data-source-icon";
 const DEFAULT_TREE: TreePayload = { dirs: [], notebooks: [] };
 
 /** 鼠标与键盘无操作多久后触发自动保存（毫秒）。 */
-const AUTO_SAVE_IDLE_MS = 5_000;
+const AUTO_SAVE_IDLE_MS = 1_000;
 
 export default function NotebookWorkspace() {
   const { data: session } = useSession();
@@ -86,7 +89,8 @@ export default function NotebookWorkspace() {
   const [settingsDraft, setSettingsDraft] = React.useState<{
     widthMode: NotebookWidthMode;
     defaultDataSourceId: number;
-  }>({ widthMode: "default", defaultDataSourceId: 0 });
+    fontSize: NotebookFontSize;
+  }>({ widthMode: "default", defaultDataSourceId: 0, fontSize: DEFAULT_NOTEBOOK_FONT_SIZE });
   const [expandedDirs, setExpandedDirs] = React.useState<Set<number>>(new Set());
   const [treeVersion, setTreeVersion] = React.useState(0);
   const [sidebarWidth, setSidebarWidth] = React.useState(() => {
@@ -127,7 +131,11 @@ export default function NotebookWorkspace() {
   /** 所有保存请求串行执行，避免自动保存与设置保存相互覆盖。 */
   function persistNotebook(
     current: NotebookDetail,
-    settings?: { widthMode?: NotebookWidthMode; defaultDataSourceId?: number }
+    settings?: {
+      widthMode?: NotebookWidthMode;
+      defaultDataSourceId?: number;
+      fontSize?: NotebookFontSize;
+    }
   ) {
     const payload = {
       name: current.name,
@@ -136,6 +144,7 @@ export default function NotebookWorkspace() {
       width_mode: settings?.widthMode ?? current.widthMode,
       default_data_source_id:
         settings?.defaultDataSourceId ?? current.defaultDataSourceId,
+      font_size: settings?.fontSize ?? current.fontSize,
     };
     const job = saveChainRef.current.then(() =>
       notebooksApi.saveNotebook(current.id, payload)
@@ -153,6 +162,7 @@ export default function NotebookWorkspace() {
     setSettingsDraft({
       widthMode: notebook.widthMode,
       defaultDataSourceId: notebook.defaultDataSourceId,
+      fontSize: notebook.fontSize,
     });
     setSettingsOpen(true);
     try {
@@ -160,6 +170,7 @@ export default function NotebookWorkspace() {
       setSettingsDraft({
         widthMode: fresh.widthMode,
         defaultDataSourceId: fresh.defaultDataSourceId,
+        fontSize: fresh.fontSize,
       });
     } catch {
       // 草稿已用本地数据初始化，读取失败时仍可编辑。
@@ -545,16 +556,10 @@ export default function NotebookWorkspace() {
     }));
   }
 
-  function shiftCell(index: number, direction: -1 | 1) {
-    const target = index + direction;
-    if (target < 0 || !notebook || target >= notebook.cells.length) return;
-    mutate((current) => {
-      const cells = [...current.cells];
-      [cells[index], cells[target]] = [cells[target], cells[index]];
-      return { ...current, cells };
-    });
-  }
-
+  // 将 from 位置的单元移动到 to 位置：to 是「移动完成后」该单元应处的最终下标。
+  // 先移除 from 再直接插入到 target，不做偏移补偿。这样上移 (to=index-1)、
+  // 下移 (to=index+1) 与拖动到任意位置 (to=目标下标) 都是同一语义；
+  // 旧实现在 from < to 时额外减 1，导致下移一格「移了又移回原位」、拖动下移错位。
   function reorderCell(from: number, to: number) {
     if (!notebook) return;
     const target = Math.max(0, Math.min(notebook.cells.length - 1, to));
@@ -562,7 +567,7 @@ export default function NotebookWorkspace() {
     mutate((current) => {
       const cells = [...current.cells];
       const [moved] = cells.splice(from, 1);
-      cells.splice(from < target ? target - 1 : target, 0, moved);
+      cells.splice(target, 0, moved);
       return { ...current, cells };
     });
   }
@@ -838,6 +843,7 @@ export default function NotebookWorkspace() {
         onToggleCollapse={() => setSidebarCollapsed((value) => !value)}
         onWidthChange={setSidebarWidth}
         onToggleDir={toggleDir}
+        onCollapseAllDirs={() => setExpandedDirs(new Set())}
         onSelectDir={(id) => {
           setActiveDirId(id);
           if (!expandedDirs.has(id)) toggleDir(id);
@@ -1036,6 +1042,7 @@ export default function NotebookWorkspace() {
                     total={notebook.cells.length}
                     running={runningId === cell.id}
                     dataSources={dataSources}
+                    fontSize={notebook.fontSize}
                     currentUser={user?.name || user?.username || "我"}
                     locked={notebookLocked}
                     onChange={(patch) => patchCell(cell.id, patch)}
@@ -1068,7 +1075,7 @@ export default function NotebookWorkspace() {
           <DialogHeader>
             <DialogTitle>笔记设置</DialogTitle>
             <DialogDescription>
-              设置笔记宽度与默认数据源；SQL 单元可单独选择数据源，否则使用这里的默认值。
+              设置笔记宽度、代码与输出的字体大小、默认数据源；SQL 单元可单独选择数据源，否则使用这里的默认值。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-1">
@@ -1095,6 +1102,31 @@ export default function NotebookWorkspace() {
                   ))}
                 </SelectContent>
               </Select>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-600">字体大小</label>
+              <Select
+                value={String(settingsDraft.fontSize)}
+                disabled={notebookLocked || settingsBusy}
+                onValueChange={(value) =>
+                  setSettingsDraft((draft) => ({
+                    ...draft,
+                    fontSize: Number(value) as NotebookFontSize,
+                  }))
+                }
+              >
+                <SelectTrigger className="h-8 w-full text-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {NOTEBOOK_FONT_SIZES.map((size) => (
+                    <SelectItem key={size} value={String(size)}>
+                      {size} px
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-[11px] text-slate-400">应用于代码编辑区与运行输出。</p>
             </div>
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-slate-600">默认数据源</label>

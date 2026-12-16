@@ -101,6 +101,7 @@ class AnalysisNotebookSave(BaseModel):
     cells: list[dict[str, Any]] = Field(default_factory=list)
     width_mode: str = "default"
     default_data_source_id: int = 0
+    font_size: int = 13
 
 
 class AnalysisNotebookMove(BaseModel):

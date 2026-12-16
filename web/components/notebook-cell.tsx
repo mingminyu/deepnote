@@ -5,6 +5,8 @@ import dynamic from "next/dynamic";
 import {
   ArrowDown,
   ArrowUp,
+  CircleCheck,
+  CircleX,
   Copy,
   Eraser,
   GripVertical,
@@ -54,6 +56,7 @@ interface CellProps {
   total: number;
   running: boolean;
   dataSources: DataSourceOption[];
+  fontSize: number;
   currentUser: string;
   /** 项目归档时锁定编辑：仅可运行与评论。 */
   locked?: boolean;
@@ -114,10 +117,13 @@ function formatDuration(ms?: number): string {
   return `${Math.round(ms)} ms`;
 }
 
-function SqlResultView({ result }: { result: SqlResult }) {
+function SqlResultView({ result, fontSize }: { result: SqlResult; fontSize: number }) {
   return (
     <div className="border-t border-slate-100 bg-white px-3 py-2">
-      <div className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+      <div
+        className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-500"
+        style={{ fontSize: Math.max(10, fontSize - 2) }}
+      >
         {result.ok ? (
           <>
             <span className="font-medium text-emerald-700">执行成功</span>
@@ -132,17 +138,17 @@ function SqlResultView({ result }: { result: SqlResult }) {
         )}
       </div>
       {result.error ? (
-        <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs text-rose-700">
+        <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-2 text-rose-700" style={{ fontSize }}>
           <span className="font-medium">[{result.error.stage}]</span> {result.error.message}
           {result.retries > 0 && ` · 已重试 ${result.retries} 次`}
         </div>
       ) : result.columns.length === 0 ? (
-        <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs text-slate-500">
+        <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-2 text-slate-500" style={{ fontSize }}>
           语句执行成功，无返回数据集
         </div>
       ) : (
         <div className="max-h-72 overflow-auto rounded border border-slate-200">
-          <table className="w-full border-collapse text-left text-xs">
+          <table className="w-full border-collapse text-left" style={{ fontSize }}>
             <thead className="sticky top-0 bg-slate-50 text-slate-600">
               <tr>
                 <th className="w-10 border-b border-r border-slate-200 px-2 py-1.5 font-medium text-slate-400">#</th>
@@ -340,6 +346,7 @@ export function NotebookCell({
   total,
   running,
   dataSources,
+  fontSize,
   currentUser,
   locked = false,
   onChange,
@@ -394,6 +401,14 @@ export function NotebookCell({
     onReorder(from, index);
   }
 
+  // 最近一次运行状态：有执行计数即已运行过，再按语言判断成功 / 失败。
+  const hasRun = cell.executionCount != null;
+  const runOk =
+    hasRun &&
+    (cell.language === "sql"
+      ? cell.sqlResult?.ok === true
+      : !cell.outputs.some((output) => output.output_type === "error"));
+
   const toolbarVisible =
     "opacity-0 group-hover:opacity-100 focus-within:opacity-100" +
     (running || dragging || commentsOpen || moreOpen ? " !opacity-100" : "");
@@ -441,13 +456,13 @@ export function NotebookCell({
             ref={commentBtnRef}
             type="button"
             title={cell.comments.length > 0 ? `查看 ${cell.comments.length} 条评论` : "评论"}
-            className="relative flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 shadow-sm transition-colors hover:bg-slate-50"
+            className="relative flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 shadow-sm transition-colors hover:bg-slate-50"
             onClick={() => setCommentsOpen((value) => !value)}
           >
             <span className="relative inline-flex">
               <MessageSquare className="h-3.5 w-3.5" />
               {cell.comments.length > 0 && (
-                <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-blue-500 ring-1 ring-white" />
+                <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-blue-500 ring-1 ring-white" />
               )}
             </span>
           </button>
@@ -455,11 +470,8 @@ export function NotebookCell({
 
         {/* 悬浮工具条：运行 / 上移 / 下移 / 删除 / 更多 */}
         <div
-          className={`absolute -top-3.5 right-14 z-30 flex items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 py-0.5 shadow-md ${toolbarVisible}`}
+          className={`absolute -top-3.5 right-[3.75rem] z-30 flex h-8 items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 shadow-md [&_button_svg]:size-3.5 ${toolbarVisible}`}
         >
-          <span className="px-0.5 text-[10px] tabular-nums text-slate-400">
-            {cell.executionCount ? `[${cell.executionCount}]` : ""}
-          </span>
           <Button
             variant="ghost"
             size="icon"
@@ -597,6 +609,7 @@ export function NotebookCell({
               value={cell.source}
               language={cell.language}
               editable={editing && !locked}
+              fontSize={fontSize}
               onChange={(value) => onChange({ source: value })}
               onFocus={() => {
                 if (!locked) setEditing(true);
@@ -604,10 +617,32 @@ export function NotebookCell({
             />
           </div>
 
+          {/* 运行状态：绿勾（失败为红叉）骑在代码区与输出区之间的分割线上，不带数字 */}
+          {hasRun && (
+            <div className="relative h-0">
+              <span
+                className="absolute -top-[7px] left-3 z-10 flex h-3.5 w-3.5 items-center justify-center bg-white"
+                title={runOk ? "运行成功" : "运行失败"}
+              >
+                {runOk ? (
+                  <CircleCheck className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <CircleX className="h-3.5 w-3.5 text-rose-600" />
+                )}
+              </span>
+            </div>
+          )}
+
           {cell.language === "python" && cell.outputs.length > 0 && (
-            <div className="max-h-80 overflow-auto border-t border-slate-100 bg-slate-50/70 px-3 py-2 font-mono text-xs">
+            <div
+              className="max-h-80 overflow-auto border-t border-slate-100 bg-slate-50/70 px-3 py-2 font-mono"
+              style={{ fontSize }}
+            >
               {cell.startedAt && (
-                <div className="mb-1 flex flex-wrap gap-x-3 gap-y-0.5 font-sans text-[11px] text-slate-500">
+                <div
+                  className="mb-1 flex flex-wrap gap-x-3 gap-y-0.5 font-sans text-slate-500"
+                  style={{ fontSize: Math.max(10, fontSize - 2) }}
+                >
                   <span>运行时间 {cell.startedAt}</span>
                   <span>时长 {formatDuration(cell.durationMs)}</span>
                 </div>
@@ -631,7 +666,9 @@ export function NotebookCell({
               )}
             </div>
           )}
-          {cell.language === "sql" && cell.sqlResult && <SqlResultView result={cell.sqlResult} />}
+          {cell.language === "sql" && cell.sqlResult && (
+            <SqlResultView result={cell.sqlResult} fontSize={fontSize} />
+          )}
         </div>
 
         {commentsOpen && (

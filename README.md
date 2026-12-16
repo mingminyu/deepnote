@@ -6,7 +6,7 @@
 
 ## 技术栈
 
-- 前端：Next.js 14 App Router（静态导出）、React 18、Auth.js v4 客户端 API 形态、shadcn/ui + Radix UI、Tailwind CSS、TanStack Table、Recharts、CodeMirror、lucide-react、sonner
+- 前端：Next.js 14 App Router（静态导出）、React 18、Auth.js v4 客户端 API 形态、shadcn/ui + Radix UI、Tailwind CSS、TanStack Table、Recharts、Monaco Editor、lucide-react、sonner
 - 后端：FastAPI、Uvicorn、PBKDF2 密码哈希、HMAC 会话令牌
 - 数据库：SQLite
 
@@ -14,25 +14,44 @@
 
 仓库根目录分为三个部分：`web/` 是前端工程，`backend/` 是 FastAPI 服务，`shared/catalog.json` 是前后端共用的菜单与权限唯一数据源。
 
+依赖：Node.js 18+ 与 Python 3.10+。以下命令均以仓库根目录为当前目录执行；Windows 请在 Git Bash 中运行（路径写法与本手册一致），macOS / Linux 可直接运行。若 `pip` 直连 PyPI 超时，可加 `-i https://mirrors.aliyun.com/pypi/simple/` 使用镜像源。
+
+### 一次性安装依赖
+
+```bash
+# 前端依赖
+cd web && npm install && cd ..
+
+# 后端虚拟环境（Windows 下 python 命令；macOS/Linux 用 python3）
+python -m venv backend/.venv
+# Windows:
+backend/.venv/Scripts/python.exe -m pip install -r backend/requirements.txt
+# macOS/Linux:
+# backend/.venv/bin/pip install -r backend/requirements.txt
+```
+
 ### 方式一：单端口运行（推荐）
 
 ```bash
-cd web
-npm install
-npm run build
-cd ..
-python3 -m venv backend/.venv
-backend/.venv/bin/pip install -r backend/requirements.txt
-PYTHONPATH=backend backend/.venv/bin/python backend/run.py
+# 1. 构建前端静态产物到 web/out（改动前端代码后需重新执行）
+cd web && npm run build && cd ..
+
+# 2. 启动服务（仓库根目录执行，Ctrl+C 停止）
+# Windows:
+PYTHONPATH=backend backend/.venv/Scripts/python.exe backend/run.py
+# macOS/Linux:
+# PYTHONPATH=backend backend/.venv/bin/python backend/run.py
 ```
 
-打开 <http://localhost:8000>。FastAPI 同时提供 `/api/*` 和 `web/out` 中的前端静态文件。
+打开 <http://localhost:8000>，用 `admin` / `admin` 登录。FastAPI 同时提供 `/api/*` 和 `web/out` 中的前端静态文件。验证：`curl -I http://localhost:8000/` 应返回 `200 OK`；接口文档在 <http://localhost:8000/docs>。
+
+> 若构建时 Next.js 报 `.next` / `out` 清理失败（沙箱或文件占用），可先把这两个目录移走再 `npm run build`。
 
 ### 方式二：前后端分离开发
 
 ```bash
 # 终端 1：FastAPI（仓库根目录执行）
-PYTHONPATH=backend backend/.venv/bin/python backend/run.py
+PYTHONPATH=backend backend/.venv/Scripts/python.exe backend/run.py
 
 # 终端 2：Next.js（web/ 目录执行，/api/* 由 next.config.mjs 代理到 8000）
 cd web && npm run dev

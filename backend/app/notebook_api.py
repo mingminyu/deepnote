@@ -200,6 +200,7 @@ def _ensure_project_editable(conn, dir_id: int, user_id: int) -> None:
 
 
 WIDTH_MODES = {"default", "wide", "full"}
+FONT_SIZES = {12, 13, 14, 16, 18, 20}
 
 
 def _default_cells() -> str:
@@ -228,6 +229,7 @@ def public_notebook(row: Any, with_cells: bool = True) -> dict[str, Any]:
         "kernel": row["kernel"],
         "widthMode": row["width_mode"] or "default",
         "defaultDataSourceId": row["default_data_source_id"],
+        "fontSize": row["font_size"] if row["font_size"] in FONT_SIZES else 13,
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
     }
@@ -827,8 +829,8 @@ def duplicate_analysis_notebook(
         ts = now_iso()
         cursor = conn.execute(
             "INSERT INTO analysis_notebooks "
-            "(owner_id, dir_id, name, kernel, cells, width_mode, default_data_source_id, sort_order, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(owner_id, dir_id, name, kernel, cells, width_mode, default_data_source_id, font_size, sort_order, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 user["id"],
                 source["dir_id"],
@@ -837,6 +839,7 @@ def duplicate_analysis_notebook(
                 source["cells"],
                 source["width_mode"] or "default",
                 source["default_data_source_id"],
+                source["font_size"] if source["font_size"] in FONT_SIZES else 13,
                 _next_sort(conn, "analysis_notebooks", user["id"], "dir_id", source["dir_id"]),
                 ts,
                 ts,
@@ -870,6 +873,8 @@ def save_analysis_notebook(
     kernel = _validate_kernel(body.kernel)
     if body.width_mode not in WIDTH_MODES:
         raise HTTPException(status_code=400, detail="宽度设置无效")
+    if body.font_size not in FONT_SIZES:
+        raise HTTPException(status_code=400, detail="字体大小设置无效")
     with connect() as conn:
         row = _owned_notebook(conn, notebook_id, user["id"])
         _ensure_project_editable(conn, row["dir_id"], user["id"])
@@ -884,7 +889,7 @@ def save_analysis_notebook(
         )
         conn.execute(
             "UPDATE analysis_notebooks SET name = ?, kernel = ?, cells = ?, "
-            "width_mode = ?, default_data_source_id = ?, updated_at = ? "
+            "width_mode = ?, default_data_source_id = ?, font_size = ?, updated_at = ? "
             "WHERE id = ?",
             (
                 unique,
@@ -892,6 +897,7 @@ def save_analysis_notebook(
                 json.dumps(body.cells, ensure_ascii=False),
                 body.width_mode,
                 body.default_data_source_id,
+                body.font_size,
                 now_iso(),
                 notebook_id,
             ),

@@ -71,6 +71,11 @@ export interface NotebookCell {
 /** 笔记内容宽度档位。 */
 export type NotebookWidthMode = "default" | "wide" | "full";
 
+/** 笔记编辑器与输出区的预设字号档位（像素）。 */
+export const NOTEBOOK_FONT_SIZES = [12, 13, 14, 16, 18, 20] as const;
+export type NotebookFontSize = (typeof NOTEBOOK_FONT_SIZES)[number];
+export const DEFAULT_NOTEBOOK_FONT_SIZE: NotebookFontSize = 13;
+
 export interface NotebookDetail {
   id: number;
   dirId: number;
@@ -78,6 +83,7 @@ export interface NotebookDetail {
   kernel: string;
   widthMode: NotebookWidthMode;
   defaultDataSourceId: number;
+  fontSize: NotebookFontSize;
   cells: NotebookCell[];
   createdAt: string;
   updatedAt: string;
@@ -127,6 +133,7 @@ export interface NotebookSavePayload {
   cells: NotebookCell[];
   width_mode?: NotebookWidthMode;
   default_data_source_id?: number;
+  font_size?: NotebookFontSize;
 }
 
 export interface PythonRunResult {

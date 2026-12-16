@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  CopyMinus,
   FileCode2,
   FilePlus2,
   Folder,
@@ -21,6 +22,7 @@ import {
   RotateCcw,
   Search,
   Trash2,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -277,6 +279,7 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   onWidthChange: (width: number) => void;
   onToggleDir: (id: number) => void;
+  onCollapseAllDirs: () => void;
   onSelectDir: (id: number) => void;
   onSelectNotebook: (id: number) => void;
   onCreateDir: (parentId: number, name: string) => void;
@@ -358,6 +361,7 @@ export function NotebookSidebar(props: SidebarProps) {
     onToggleCollapse,
     onWidthChange,
     onToggleDir,
+    onCollapseAllDirs,
     onSelectDir,
     onSelectNotebook,
     onCreateDir,
@@ -870,8 +874,7 @@ export function NotebookSidebar(props: SidebarProps) {
       className="relative flex shrink-0 flex-col border-r border-slate-200 bg-white"
       style={{ width }}
     >
-      <div className="flex h-11 items-center justify-between border-b border-slate-100 px-3">
-        <span className="text-sm font-semibold text-slate-800">数据分析</span>
+      <div className="flex h-11 items-center justify-end border-b border-slate-100 px-3">
         <div className="flex items-center gap-0.5">
           <Button
             variant="ghost"
@@ -895,6 +898,15 @@ export function NotebookSidebar(props: SidebarProps) {
             variant="ghost"
             size="icon"
             className="h-7 w-7"
+            title="折叠所有项目"
+            onClick={onCollapseAllDirs}
+          >
+            <CopyMinus className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
             title="折叠侧栏"
             onClick={onToggleCollapse}
           >
@@ -902,7 +914,7 @@ export function NotebookSidebar(props: SidebarProps) {
           </Button>
         </div>
       </div>
-      <div className="px-2 pb-1">
+      <div className="px-2 pb-1 pt-2">
         <div className="relative">
           <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
           <input
@@ -918,7 +930,7 @@ export function NotebookSidebar(props: SidebarProps) {
               className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-600"
               onClick={() => setSearch("")}
             >
-              <Trash2 className="h-3 w-3" />
+              <X className="h-3 w-3" />
             </button>
           )}
         </div>

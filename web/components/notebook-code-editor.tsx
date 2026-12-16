@@ -129,6 +129,7 @@ export default function NotebookCodeEditor({
   value,
   language,
   editable,
+  fontSize,
   onChange,
   onFocus,
   onKeyDown,
@@ -136,13 +137,15 @@ export default function NotebookCodeEditor({
   value: string;
   language: CellLanguage;
   editable: boolean;
+  fontSize: number;
   onChange: (value: string) => void;
   onFocus?: () => void;
   onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
 }) {
-  // Monaco 需要显式高度：按行数估算，行数变化时自动增高
+  // 行高随字号缩放（13px 时保持原 20px 行高），Monaco 需显式高度：按行数估算
+  const lineHeight = Math.round(fontSize * 20 / 13);
   const lineCount = Math.max(value.split("\n").length, 1);
-  const height = lineCount * 20 + 12;
+  const height = lineCount * lineHeight + 12;
 
   return (
     <div onKeyDown={onKeyDown}>
@@ -160,8 +163,8 @@ export default function NotebookCodeEditor({
         options={{
           readOnly: !editable,
           readOnlyMessage: { value: "归档状态下无法编辑" },
-          fontSize: 13,
-          lineHeight: 20,
+          fontSize,
+          lineHeight,
           fontFamily:
             "ui-monospace, SFMono-Regular, Menlo, Monaco, 'JetBrains Mono', monospace",
           minimap: { enabled: false },

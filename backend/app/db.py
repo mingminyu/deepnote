@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS analysis_notebooks (
     sort_order  INTEGER NOT NULL DEFAULT 0,
     width_mode  TEXT NOT NULL DEFAULT 'default',
     default_data_source_id INTEGER NOT NULL DEFAULT 0,
+    font_size   INTEGER NOT NULL DEFAULT 13,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     deleted_at  TEXT
@@ -280,6 +281,11 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE analysis_notebooks "
                 "ADD COLUMN default_data_source_id INTEGER NOT NULL DEFAULT 0"
+            )
+        if "font_size" not in nb_columns:
+            conn.execute(
+                "ALTER TABLE analysis_notebooks "
+                "ADD COLUMN font_size INTEGER NOT NULL DEFAULT 13"
             )
 
         for code, name, description in (
