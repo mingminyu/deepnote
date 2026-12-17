@@ -418,6 +418,7 @@ export function NotebookSidebar(props: SidebarProps) {
   const [search, setSearch] = React.useState("");
   const [archivedOpen, setArchivedOpen] = React.useState(false);
   const [sharedOpen, setSharedOpen] = React.useState(true);
+  const [openMenuKey, setOpenMenuKey] = React.useState<string | null>(null);
   const [requestTarget, setRequestTarget] = React.useState<{
     notebook: SharedNotebook;
     permission: RequestablePermission;
@@ -702,8 +703,19 @@ export function NotebookSidebar(props: SidebarProps) {
                     )}
                   </span>
                 )}
-                <span className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-                  <DropdownMenu>
+                <span
+                  className={`flex items-center gap-0.5 transition-opacity ${
+                    openMenuKey === `dir-${dir.id}`
+                      ? "opacity-100"
+                      : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+                  }`}
+                >
+                  <DropdownMenu
+                    open={openMenuKey === `dir-${dir.id}`}
+                    onOpenChange={(open) =>
+                      setOpenMenuKey(open ? `dir-${dir.id}` : null)
+                    }
+                  >
                     <DropdownMenuTrigger asChild>
                       <button
                         type="button"
@@ -856,8 +868,19 @@ export function NotebookSidebar(props: SidebarProps) {
                   )}
                 </span>
               )}
-              <span className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-                <DropdownMenu>
+              <span
+                className={`flex items-center gap-0.5 transition-opacity ${
+                  openMenuKey === `note-${notebook.id}`
+                    ? "opacity-100"
+                    : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+                }`}
+              >
+                <DropdownMenu
+                  open={openMenuKey === `note-${notebook.id}`}
+                  onOpenChange={(open) =>
+                    setOpenMenuKey(open ? `note-${notebook.id}` : null)
+                  }
+                >
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
@@ -1142,12 +1165,21 @@ export function NotebookSidebar(props: SidebarProps) {
                       <span className="shrink-0 rounded bg-sky-50 px-1 text-[10px] text-sky-600">
                         {PERMISSION_LABELS[notebook.permission]}
                       </span>
-                      <DropdownMenu>
+                      <DropdownMenu
+                        open={openMenuKey === `shared-${notebook.id}`}
+                        onOpenChange={(open) =>
+                          setOpenMenuKey(open ? `shared-${notebook.id}` : null)
+                        }
+                      >
                         <DropdownMenuTrigger asChild>
                           <button
                             type="button"
                             title="更多操作"
-                            className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-white hover:text-emerald-600 focus-within:opacity-100 group-hover:opacity-100"
+                            className={`rounded p-0.5 text-slate-400 transition-opacity hover:bg-white hover:text-emerald-600 ${
+                              openMenuKey === `shared-${notebook.id}`
+                                ? "opacity-100"
+                                : "opacity-0 group-hover:opacity-100 focus:opacity-100"
+                            }`}
                             onClick={(event) => event.stopPropagation()}
                           >
                             <MoreHorizontal className="h-3.5 w-3.5" />

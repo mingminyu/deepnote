@@ -49,6 +49,7 @@ import {
   type SharedNotebook,
   type TreePayload,
 } from "@/lib/notebooks";
+import { NotebookAiInput } from "@/components/notebook-ai-input";
 import { NotebookCell as CellView } from "@/components/notebook-cell";
 import { NotebookShareDialog } from "@/components/notebook-share-dialog";
 import { NotebookSidebar } from "@/components/notebook-sidebar";
@@ -758,6 +759,7 @@ export default function NotebookWorkspace() {
           dataSourceId,
           cell.source,
           true,
+          cell.unlimitedRows === true,
           controller.signal
         );
         if (controller.signal.aborted) return;
@@ -1227,36 +1229,43 @@ export default function NotebookWorkspace() {
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto bg-slate-50/50 px-6 py-3">
-              <div className={`mx-auto ${widthClass}`}>
-                {notebook.cells.map((cell, index) => (
-                  <CellView
-                    key={cell.id}
-                    cell={cell}
-                    index={index}
-                    total={notebook.cells.length}
-                    running={runningId === cell.id}
-                    queued={queuedIds.includes(cell.id)}
-                    dataSources={dataSources}
-                    fontSize={notebook.fontSize}
-                    currentUser={user?.name || user?.username || "我"}
-                    locked={notebookReadOnly}
-                    readOnlyReason={readOnlyReason}
-                    onChange={(patch) => patchCell(cell.id, patch)}
-                    onInsert={insertCell}
-                    onDelete={removeCell}
-                    onDuplicate={duplicateCell}
-                    onReorder={reorderCell}
-                    onRun={() => runCell(cell.id)}
-                    onStop={() => void stopCell(cell.id)}
-                    onAi={openAiAssistant}
-                    onAddComment={(content) => addComment(cell.id, content)}
-                    onUpdateComment={(commentId, content) =>
-                      updateComment(cell.id, commentId, content)
-                    }
-                    onDeleteComment={(commentId) => deleteComment(cell.id, commentId)}
-                  />
-                ))}
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/50 px-6 py-3">
+                <div className={`mx-auto ${widthClass}`}>
+                  {notebook.cells.map((cell, index) => (
+                    <CellView
+                      key={cell.id}
+                      cell={cell}
+                      index={index}
+                      total={notebook.cells.length}
+                      running={runningId === cell.id}
+                      queued={queuedIds.includes(cell.id)}
+                      dataSources={dataSources}
+                      fontSize={notebook.fontSize}
+                      currentUser={user?.name || user?.username || "我"}
+                      locked={notebookReadOnly}
+                      readOnlyReason={readOnlyReason}
+                      onChange={(patch) => patchCell(cell.id, patch)}
+                      onInsert={insertCell}
+                      onDelete={removeCell}
+                      onDuplicate={duplicateCell}
+                      onReorder={reorderCell}
+                      onRun={() => runCell(cell.id)}
+                      onStop={() => void stopCell(cell.id)}
+                      onAi={openAiAssistant}
+                      onAddComment={(content) => addComment(cell.id, content)}
+                      onUpdateComment={(commentId, content) =>
+                        updateComment(cell.id, commentId, content)
+                      }
+                      onDeleteComment={(commentId) => deleteComment(cell.id, commentId)}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="shrink-0 bg-white px-6 pb-3 pt-2">
+                <div className={`mx-auto ${widthClass}`}>
+                  <NotebookAiInput />
+                </div>
               </div>
             </div>
           </>

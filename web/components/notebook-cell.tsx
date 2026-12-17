@@ -22,6 +22,7 @@ import {
 
 import { DataSourceIcon } from "@/components/data-source-icon";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -43,6 +44,7 @@ import type {
 } from "@/lib/notebooks";
 import type { DataSourceOption } from "@/lib/data-sources";
 import { LanguageIcon } from "@/components/language-icon";
+import { SqlResultTable } from "@/components/sql-result-table";
 
 const NotebookCodeEditor = dynamic(() => import("./notebook-code-editor"), {
   ssr: false,
@@ -148,7 +150,11 @@ function SqlResultView({ result, fontSize }: { result: SqlResult; fontSize: numb
         {result.ok ? (
           <>
             <span className="font-medium text-emerald-700">执行成功</span>
-            <span>返回 {result.row_count} 行{result.truncated ? "（仅展示前 1000 行）" : ""}</span>
+            <span>
+              展示 {result.row_count} 行
+              {result.truncated ? `（最多 ${result.max_rows ?? 10000} 行）` : ""}
+              {result.applied_limit ? ` · 已自动 LIMIT ${result.applied_limit}` : ""}
+            </span>
             <span>时长 {formatDuration(result.elapsed_ms)}</span>
             <span>运行时间 {result.finished_at}</span>
             <span>EXPLAIN {result.explain_ok ? "预检通过" : "未启用"}</span>
@@ -168,32 +174,7 @@ function SqlResultView({ result, fontSize }: { result: SqlResult; fontSize: numb
           语句执行成功，无返回数据集
         </div>
       ) : (
-        <div className="max-h-72 overflow-auto rounded border border-slate-200">
-          <table className="w-full border-collapse text-left" style={{ fontSize }}>
-            <thead className="sticky top-0 bg-slate-50 text-slate-600">
-              <tr>
-                <th className="w-10 border-b border-r border-slate-200 px-2 py-1.5 font-medium text-slate-400">#</th>
-                {result.columns.map((column, i) => (
-                  <th key={i} className="whitespace-nowrap border-b border-slate-200 px-2.5 py-1.5 font-medium">
-                    {column}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody className="tabular-nums text-slate-700">
-              {result.rows.map((row, rowIndex) => (
-                <tr key={rowIndex} className="hover:bg-emerald-50/40">
-                  <td className="border-b border-r border-slate-100 px-2 py-1 text-slate-400">{rowIndex + 1}</td>
-                  {row.map((value, colIndex) => (
-                    <td key={colIndex} className="max-w-[320px] truncate border-b border-slate-100 px-2.5 py-1" title={value === null ? "NULL" : String(value)}>
-                      {value === null ? <span className="italic text-slate-400">NULL</span> : String(value)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <SqlResultTable result={result} fontSize={fontSize} />
       )}
     </div>
   );
@@ -637,6 +618,22 @@ export function NotebookCell({
                   ))}
                 </SelectContent>
               </Select>
+            )}
+            {cell.language === "sql" && (
+              <label
+                className="ml-auto flex shrink-0 items-center gap-1.5 text-[11px] text-slate-500"
+                title="关闭时，SQL 未写 LIMIT 会自动追加 LIMIT 500；开启后不再自动限制行数"
+              >
+                <Switch
+                  checked={cell.unlimitedRows === true}
+                  disabled={locked}
+                  aria-label="解除行数限制"
+                  onCheckedChange={(checked) =>
+                    onChange({ unlimitedRows: checked })
+                  }
+                />
+                解除行数限制
+              </label>
             )}
           </div>
 

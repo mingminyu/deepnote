@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SQL 结果表 · 交互示例（Mock 数据）</title>
+<style>
+  :root {
+    --border: #e2e8f0;
+    --border-soft: #f1f5f9;
+    --head-bg: #f8fafc;
+    --hover: #ecfdf5;
+    --text: #334155;
+    --muted: #94a3b8;
+    --subtle: #64748b;
+    --accent: #059669;
+    --accent-soft: #d1fae5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--text);
+    background: #f1f5f9;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page { max-width: 1040px; margin: 32px auto; padding: 0 20px; }
+  .title { font-size: 17px; font-weight: 650; margin: 0 0 4px; }
+  .subtitle { font-size: 12px; color: var(--subtle); margin: 0 0 16px; line-height: 1.7; }
+  .badge { display: inline-block; background: var(--accent-soft); color: var(--accent); border-radius: 4px; padding: 1px 7px; font-size: 11px; font-weight: 600; margin-right: 8px; }
+  .card { background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 1px 2px rgba(15,23,42,.04); overflow: hidden; }
+  .meta { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 10px 14px; font-size: 12px; color: var(--subtle); border-bottom: 1px solid var(--border-soft); }
+  .meta .ok { color: var(--accent); font-weight: 600; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 8px 14px; font-size: 12px; color: var(--subtle); border-bottom: 1px solid var(--border-soft); }
+  .toolbar > span { display: inline-flex; align-items: center; gap: 5px; }
+  .hidden-tag { border: 1px dashed var(--border); border-radius: 4px; padding: 1px 6px; font-size: 11px; color: var(--muted); background: #fff; cursor: pointer; }
+  .hidden-tag:hover { border-color: var(--accent); color: var(--accent); }
+  .linkbtn { border: 0; background: none; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0 2px; }
+  .tbl-wrap { overflow: auto; max-height: 460px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  thead th { position: sticky; top: 0; background: var(--head-bg); color: #475569; font-weight: 600; text-align: left; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); padding: 8px 10px; white-space: nowrap; z-index: 2; }
+  thead th.rowhead { width: 42px; text-align: center; color: var(--muted); font-weight: 500; }
+  .th-inner { display: flex; align-items: center; gap: 6px; }
+  .grip { cursor: grab; color: #cbd5e1; font-size: 15px; line-height: 1; user-select: none; padding: 0 1px; }
+  .grip:active { cursor: grabbing; }
+  th.dragover { box-shadow: inset 3px 0 0 var(--accent); }
+  th.dragging { opacity: .5; }
+  .sort-mark { color: var(--accent); font-size: 11px; }
+  .colmenu-btn { margin-left: auto; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; padding: 2px 4px; border-radius: 4px; line-height: 1; }
+  .colmenu-btn:hover { background: #e2e8f0; color: #475569; }
+  .colmenu-btn.filtered { color: var(--accent); }
+  tbody td { border-bottom: 1px solid var(--border-soft); padding: 7px 10px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  tbody tr:hover { background: var(--hover); }
+  tbody td.rowhead { text-align: center; }
+  .rowhead svg { vertical-align: middle; }
+  .rowopen { display: inline-flex; align-items: center; justify-content: center; color: var(--muted); background: none; border: 0; cursor: pointer; padding: 3px; border-radius: 4px; }
+  .rowopen:hover { background: var(--accent-soft); color: var(--accent); }
+  .null { color: var(--muted); font-style: italic; }
+  .empty { text-align: center; color: var(--muted); padding: 28px; }
+  .pager { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; padding: 10px 14px; font-size: 12px; color: var(--subtle); border-top: 1px solid var(--border-soft); }
+  .pager select { height: 26px; border: 1px solid var(--border); border-radius: 5px; padding: 0 6px; font-size: 12px; background: #fff; }
+  .pager .nav { display: flex; align-items: center; gap: 8px; }
+  .pager button { height: 26px; min-width: 26px; border: 1px solid var(--border); background: #fff; border-radius: 5px; color: var(--text); cursor: pointer; font-size: 12px; padding: 0 8px; }
+  .pager button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .pager button:disabled { opacity: .45; cursor: not-allowed; }
+  /* floating menu */
+  #menu { position: fixed; z-index: 50; min-width: 168px; max-height: 300px; overflow: auto; background: #fff; border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(15,23,42,.14); padding: 5px; display: none; font-size: 13px; }
+  #menu .label { font-size: 11px; color: var(--muted); padding: 5px 8px 4px; }
+  #menu .sep { height: 1px; background: var(--border-soft); margin: 4px 0; }
+  #menu .item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+  #menu .item:hover { background: var(--head-bg); }
+  #menu .item .ic { width: 14px; color: var(--subtle); text-align: center; }
+  /* per-column filter panel */
+  #filter-panel { position: fixed; z-index: 60; width: 224px; background: #fff; border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(15,23,42,.16); display: none; font-size: 13px; }
+  #filter-panel .fp-title { padding: 8px 10px; font-weight: 600; font-size: 12px; color: var(--subtle); border-bottom: 1px solid var(--border-soft); }
+  #filter-panel .fp-search { padding: 6px 8px; }
+  #filter-panel .fp-search input { width: 100%; height: 26px; border: 1px solid var(--border); border-radius: 5px; padding: 0 7px; font-size: 12px; outline: none; }
+  #filter-panel .fp-search input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  #filter-panel .fp-list { max-height: 220px; overflow: auto; padding: 2px 6px; }
+  #filter-panel .fp-item { display: flex; align-items: center; gap: 8px; padding: 5px 4px; cursor: pointer; border-radius: 4px; }
+  #filter-panel .fp-item:hover { background: var(--head-bg); }
+  #filter-panel .fp-val { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #filter-panel .fp-count { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  #filter-panel .fp-range { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  #filter-panel .fp-range label { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--subtle); }
+  #filter-panel .fp-range input { flex: 1; min-width: 0; height: 26px; border: 1px solid var(--border); border-radius: 5px; padding: 0 7px; font-size: 12px; outline: none; }
+  #filter-panel .fp-range input:focus { border-color: var(--accent); }
+  #filter-panel .fp-foot { border-top: 1px solid var(--border-soft); padding: 6px 8px; display: flex; justify-content: flex-end; }
+  #filter-panel .fp-foot button { border: 0; background: none; color: var(--accent); cursor: pointer; font-size: 12px; }
+  /* dialog */
+  .overlay { position: fixed; inset: 0; background: rgba(15,23,42,.35); display: none; align-items: center; justify-content: center; z-index: 100; }
+  .dialog { background: #fff; width: min(520px, 92vw); max-height: 80vh; overflow: auto; border-radius: 12px; box-shadow: 0 20px 60px rgba(15,23,42,.25); padding: 20px 22px; }
+  .dialog h3 { margin: 0 0 4px; font-size: 16px; }
+  .dialog p { margin: 0 0 16px; font-size: 12px; color: var(--subtle); }
+  .kv { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .kv .row { display: grid; grid-template-columns: 40% 1fr; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--border-soft); font-size: 13px; }
+  .kv .row:last-child { border-bottom: 0; }
+  .kv .k { color: var(--subtle); font-weight: 600; word-break: break-word; }
+  .kv .v { word-break: break-all; }
+  .dialog .foot { display: flex; justify-content: flex-end; margin-top: 16px; }
+  .dialog .foot button { height: 30px; padding: 0 14px; background: var(--accent); color: #fff; border: 0; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  .hint { font-size: 11px; color: var(--muted); margin-top: 10px; line-height: 1.7; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1 class="title"><span class="badge">DEMO</span>SQL 结果表 · 交互示例</h1>
+  <p class="subtitle">使用 Mock 数据复刻真实组件的全部交互：① 拖动列头排序 ② 列更多菜单（升序 / 降序 / 筛选 / 隐藏） ③ 行首 <b>Scan</b> 图标点击看整行 ④ 双击隐藏列标签恢复显示 ⑤ 分页。筛选只对所选列生效：字符串按「值 + 计数」勾选，数值按最小 / 最大值范围。</p>
+
+  <div class="card">
+    <div class="meta">
+      <span class="ok">● 执行成功</span>
+      <span>返回 13 行</span>
+      <span>时长 321 ms</span>
+      <span>运行时间 2026-12-17 16:05:00</span>
+      <span>EXPLAIN 预检通过</span>
+    </div>
+    <div class="toolbar">
+      <span id="colcount"></span>
+      <span id="hidden-tags"></span>
+      <span id="filter-state"></span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead id="thead"></thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+    <div class="pager" id="pager"></div>
+  </div>
+  <p class="hint">说明：本页为独立演示（原生实现，交互与真实 React 组件一致），数据为 Mock。真实组件位于 <code>web/components/sql-result-table.tsx</code>，基于 TanStack Table + dnd kit。</p>
+</div>
+
+<div id="menu"></div>
+<div id="filter-panel"></div>
+
+<div class="overlay" id="overlay">
+  <div class="dialog" role="dialog" aria-modal="true">
+    <h3>行数据</h3>
+    <p id="dlg-sub"></p>
+    <div class="kv" id="dlg-kv"></div>
+    <div class="foot"><button onclick="closeDialog()">关闭</button></div>
+  </div>
+</div>
+
+<script>
+  const SCAN_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></svg>`;
+
+  const COLS = [
+    { id: "name",     label: "Name",     type: "str" },
+    { id: "email",    label: "Email",    type: "str" },
+    { id: "status",   label: "Status",   type: "str" },
+    { id: "location", label: "Location", type: "str" },
+    { id: "balance",  label: "Balance",  type: "num" },
+  ];
+  const RAW = [
+    { name: "Sarah Chen",   email: "sarah.c@company.com",  status: "Active",   location: "Singapore",        balance: 600.00 },
+    { name: "Maria Garcia", email: "m.garcia@company.com", status: "Active",   location: "Madrid, Spain",    balance: 0.00 },
+    { name: "Lars Nielsen", email: "l.nielsen@company.com",status: "Active",   location: "Stockholm, SE",    balance: 1000.00 },
+    { name: "James Wilson", email: "j.wilson@company.com", status: "Inactive", location: "London, UK",       balance: 650.00 },
+    { name: "Alex Thompson",email: "a.thompson@company.com",status: "Inactive", location: "San Francisco, US",balance: 1750.00 },
+    { name: "Priya Patel",  email: "p.patel@company.com",   status: "Active",   location: "Bangalore, IN",    balance: 420.00 },
+    { name: "Tom Brown",    email: "t.brown@company.com",   status: "Inactive", location: "Toronto, CA",      balance: 0.00 },
+    { name: "Yuki Tanaka",  email: "y.tanaka@company.com",  status: "Active",   location: "Tokyo, JP",        balance: 2100.00 },
+    { name: "Ana Silva",    email: "a.silva@company.com",   status: "Active",   location: "Sao Paulo, BR",    balance: null },
+    { name: "Nora Lee",     email: "n.lee@company.com",     status: "Inactive", location: "Seoul, KR",        balance: 880.00 },
+    { name: "Omar Haddad",  email: "o.haddad@company.com",  status: "Active",   location: "Dubai, AE",        balance: 1240.00 },
+    { name: "Emma Davis",   email: "e.davis@company.com",   status: "Active",   location: "Sydney, AU",       balance: 560.00 },
+    { name: "Wei Zhang",    email: "w.zhang@company.com",   status: "Inactive", location: "Shanghai, CN",     balance: 730.00 },
+  ];
+
+  const state = {
+    order: COLS.map(c => c.id),
+    visible: new Set(COLS.map(c => c.id)),
+    sort: null,   // { id, dir: 'asc' | 'desc' }
+    filters: {},  // { colId: string[] | { min, max } }
+    pageIndex: 0,
+    pageSize: 10,
+    detailIndex: null,
+    filterColumn: null, // 当前打开筛选面板的列
+  };
+
+  const $ = s => document.querySelector(s);
+  const colById = id => COLS.find(c => c.id === id);
+  const visibleCols = () => state.order.filter(id => state.visible.has(id));
+
+  function cellText(col, row) {
+    const v = row[col.id];
+    if (v === null || v === undefined) return "NULL";
+    return String(v);
+  }
+  function fmt(col, row) {
+    const v = row[col.id];
+    if (v === null || v === undefined) return '<span class="null">NULL</span>';
+    if (col.type === "num") return "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const s = String(v);
+    return s.replace(/[&<>]/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[m]));
+  }
+  function rawText(col, row) {
+    const v = row[col.id];
+    if (v === null || v === undefined) return "NULL";
+    if (col.type === "num") return "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return String(v);
+  }
+  function distinctValues(id) {
+    const col = colById(id);
+    const counts = new Map();
+    RAW.forEach(r => {
+      const key = cellText(col, r);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    return [...counts.entries()]
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => a.value.localeCompare(b.value, undefined, { numeric: true }));
+  }
+
+  function computeRows() {
+    let rows = RAW.map((r, i) => ({ r, i }));
+    for (const [id, f] of Object.entries(state.filters)) {
+      const col = colById(id);
+      rows = rows.filter(({ r }) => {
+        const v = r[id];
+        if (Array.isArray(f)) return f.includes(cellText(col, r));
+        if (typeof v !== "number") return false;
+        if (f.min !== "" && v < Number(f.min)) return false;
+        if (f.max !== "" && v > Number(f.max)) return false;
+        return true;
+      });
+    }
+    if (state.sort) {
+      const col = colById(state.sort.id);
+      const dir = state.sort.dir === "asc" ? 1 : -1;
+      rows.sort((a, b) => {
+        const av = a.r[col.id], bv = b.r[col.id];
+        if (av === null || av === undefined) return 1;
+        if (bv === null || bv === undefined) return -1;
+        if (col.type === "num") return (Number(av) - Number(bv)) * dir;
+        return String(av).localeCompare(String(bv), undefined, { sensitivity: "base" }) * dir;
+      });
+    }
+    return rows;
+  }
+
+  function render() {
+    const cols = visibleCols();
+    const rows = computeRows();
+    const pageCount = Math.max(1, Math.ceil(rows.length / state.pageSize));
+    if (state.pageIndex >= pageCount) state.pageIndex = pageCount - 1;
+    const start = state.pageIndex * state.pageSize;
+    const pageRows = rows.slice(start, start + state.pageSize);
+
+    // header（无全局筛选行，筛选只通过列面板）
+    let h = `<tr><th class='rowhead'>${SCAN_SVG}</th>`;
+    for (const id of cols) {
+      const c = colById(id);
+      const mark = state.sort && state.sort.id === id
+        ? `<span class="sort-mark">${state.sort.dir === "asc" ? "▲" : "▼"}</span>` : "";
+      const filtered = state.filters[id] !== undefined;
+      h += `<th draggable="true" data-col="${id}">
+        <div class="th-inner">
+          <span class="grip" title="拖动调整列顺序">⠿</span>
+          <span>${c.label}</span>${mark}
+          <button class="colmenu-btn${filtered ? " filtered" : ""}" data-colmenu="${id}" title="${filtered ? "列操作（已筛选）" : "列操作"}">${filtered ? "⚲" : "▾"}</button>
+        </div></th>`;
+    }
+    h += "</tr>";
+    $("#thead").innerHTML = h;
+
+    // body
+    let b = "";
+    if (pageRows.length === 0) {
+      b = `<tr><td class="empty" colspan="${cols.length + 1}">无匹配数据</td></tr>`;
+    } else {
+      for (const { r, i } of pageRows) {
+        b += `<tr><td class="rowhead"><button class="rowopen" data-row="${i}" title="查看此行数据">${SCAN_SVG}</button></td>`;
+        for (const id of cols) b += `<td title="${rawText(colById(id), r).replace(/"/g,"&quot;")}">${fmt(colById(id), r)}</td>`;
+        b += "</tr>";
+      }
+    }
+    $("#tbody").innerHTML = b;
+
+    // toolbar：统计 + 隐藏列标签（双击恢复）+ 清除筛选
+    $("#colcount").textContent = `${rows.length} 行 · 显示 ${cols.length}/${COLS.length} 列` + (rows.length !== RAW.length ? `（从 ${RAW.length} 行筛选）` : "");
+    const hidden = COLS.filter(c => !state.visible.has(c.id));
+    $("#hidden-tags").innerHTML = hidden.length
+      ? `已隐藏：${hidden.map(c => `<button class="hidden-tag" data-show="${c.id}" title="双击显示此列">${c.label}</button>`).join("")}`
+      : "";
+    $("#filter-state").innerHTML = Object.keys(state.filters).length
+      ? `<button class="linkbtn" id="clear-all">✕ 清除全部筛选</button>` : "";
+
+    // pager
+    $("#pager").innerHTML = `
+      <div>每页
+        <select id="pagesize">
+          ${[10,20,50,100].map(n => `<option value="${n}" ${n === state.pageSize ? "selected" : ""}>${n}</option>`).join("")}
+        </select> 行
+      </div>
+      <div class="nav">
+        <span>第 ${pageCount === 0 ? 0 : state.pageIndex + 1} / ${pageCount} 页 · 共 ${rows.length} 行</span>
+        <button data-page="prev" ${state.pageIndex <= 0 ? "disabled" : ""}>‹</button>
+        <button data-page="next" ${state.pageIndex >= pageCount - 1 ? "disabled" : ""}>›</button>
+      </div>`;
+
+    bindDynamic();
+  }
+
+  function bindDynamic() {
+    document.querySelectorAll("[data-row]").forEach(el => {
+      el.addEventListener("click", () => openDialog(Number(el.dataset.row)));
+    });
+    document.querySelectorAll("[data-colmenu]").forEach(el => {
+      el.addEventListener("click", e => { e.stopPropagation(); openColMenu(el, el.dataset.colmenu); });
+    });
+    document.querySelectorAll("[data-show]").forEach(el => {
+      el.addEventListener("dblclick", () => { state.visible.add(el.dataset.show); hideMenus(); render(); });
+    });
+    const clearAll = $("#clear-all");
+    if (clearAll) clearAll.addEventListener("click", () => { state.filters = {}; hideMenus(); render(); });
+    document.querySelectorAll("thead th[draggable]").forEach(th => {
+      th.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", th.dataset.col); th.classList.add("dragging"); });
+      th.addEventListener("dragend", () => { th.classList.remove("dragging"); document.querySelectorAll("th.dragover").forEach(x => x.classList.remove("dragover")); });
+      th.addEventListener("dragover", e => { e.preventDefault(); th.classList.add("dragover"); });
+      th.addEventListener("dragleave", () => th.classList.remove("dragover"));
+      th.addEventListener("drop", e => {
+        e.preventDefault(); th.classList.remove("dragover");
+        const from = e.dataTransfer.getData("text/plain"), to = th.dataset.col;
+        if (!from || !to || from === to) return;
+        const f = state.order.indexOf(from), t = state.order.indexOf(to);
+        state.order.splice(f, 1); state.order.splice(t, 0, from);
+        hideMenus(); render();
+      });
+    });
+    $("#pagesize").addEventListener("change", e => { state.pageSize = Number(e.target.value); state.pageIndex = 0; render(); });
+    document.querySelectorAll("[data-page]").forEach(el => {
+      el.addEventListener("click", () => {
+        if (el.dataset.page === "prev") state.pageIndex--; else state.pageIndex++;
+        render();
+      });
+    });
+  }
+
+  function hideMenus() {
+    $("#menu").style.display = "none";
+    $("#filter-panel").style.display = "none";
+    state.filterColumn = null;
+  }
+  function placeFloating(el, anchor) {
+    el.style.display = "block";
+    const r = anchor.getBoundingClientRect();
+    const w = el.offsetWidth, h = el.offsetHeight;
+    let left = Math.min(r.left, window.innerWidth - w - 8);
+    let top = r.bottom + 4;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 4);
+    el.style.left = Math.max(8, left) + "px";
+    el.style.top = top + "px";
+  }
+  function openColMenu(anchor, id) {
+    const m = $("#menu");
+    $("#filter-panel").style.display = "none";
+    state.filterColumn = null;
+    m.innerHTML = `
+      <div class="label">列操作</div><div class="sep"></div>
+      <div class="item" data-act="asc" data-id="${id}"><span class="ic">↑</span>升序</div>
+      <div class="item" data-act="desc" data-id="${id}"><span class="ic">↓</span>降序</div>
+      <div class="item" data-act="filter" data-id="${id}"><span class="ic">⚲</span>筛选${state.filters[id] !== undefined ? "（已设置）" : ""}</div>
+      <div class="sep"></div>
+      <div class="item" data-act="hide" data-id="${id}"><span class="ic">⊘</span>隐藏此列</div>`;
+    m.querySelectorAll("[data-act]").forEach(it => {
+      it.addEventListener("click", () => {
+        const act = it.dataset.act;
+        if (act === "asc" || act === "desc") state.sort = { id: it.dataset.id, dir: act };
+        if (act === "filter") { m.style.display = "none"; openFilterPanel(anchor, it.dataset.id); return; }
+        if (act === "hide") state.visible.delete(it.dataset.id);
+        hideMenus(); render();
+      });
+    });
+    placeFloating(m, anchor);
+  }
+
+  function openFilterPanel(anchor, id) {
+    const p = $("#filter-panel");
+    const col = colById(id);
+    state.filterColumn = id;
+    let body;
+    if (col.type === "str") {
+      const all = distinctValues(id);
+      const selected = Array.isArray(state.filters[id]) ? state.filters[id] : all.map(d => d.value);
+      body = `
+        <div class="fp-search"><input id="fp-search" placeholder="搜索值…" /></div>
+        <div class="fp-list" id="fp-list">
+          ${all.map(d => `<label class="fp-item" data-val="${d.value.replace(/"/g, "&quot;")}">
+            <input type="checkbox" data-fp-value="${d.value.replace(/"/g, "&quot;")}" ${selected.includes(d.value) ? "checked" : ""} />
+            <span class="fp-val">${d.value}</span><span class="fp-count">${d.count}</span>
+          </label>`).join("")}
+        </div>`;
+    } else {
+      const f = state.filters[id] || { min: "", max: "" };
+      body = `
+        <div class="fp-range">
+          <label>最小值<input type="number" id="fp-min" placeholder="最小" value="${f.min || ""}" /></label>
+          <label>最大值<input type="number" id="fp-max" placeholder="最大" value="${f.max || ""}" /></label>
+        </div>`;
+    }
+    p.innerHTML = `
+      <div class="fp-title">⚲ ${col.label} 的筛选器</div>
+      ${body}
+      <div class="fp-foot"><button id="fp-clear">清除筛选</button></div>`;
+    placeFloating(p, anchor);
+
+    if (col.type === "str") {
+      const all = distinctValues(id);
+      const search = $("#fp-search");
+      search.addEventListener("input", () => {
+        const q = search.value.toLowerCase();
+        document.querySelectorAll("#fp-list .fp-item").forEach(el => {
+          el.style.display = el.dataset.val.toLowerCase().includes(q) ? "flex" : "none";
+        });
+      });
+      document.querySelectorAll("[data-fp-value]").forEach(cb => {
+        cb.addEventListener("change", () => {
+          const selected = Array.isArray(state.filters[id]) ? state.filters[id] : all.map(d => d.value);
+          const val = cb.dataset.fpValue;
+          const next = cb.checked ? [...new Set([...selected, val])] : selected.filter(v => v !== val);
+          if (next.length === all.length) delete state.filters[id]; else state.filters[id] = next;
+          state.pageIndex = 0;
+          render();
+        });
+      });
+    } else {
+      const applyRange = () => {
+        const min = $("#fp-min").value, max = $("#fp-max").value;
+        if (min === "" && max === "") delete state.filters[id]; else state.filters[id] = { min, max };
+        state.pageIndex = 0;
+        render();
+      };
+      $("#fp-min").addEventListener("input", applyRange);
+      $("#fp-max").addEventListener("input", applyRange);
+    }
+    $("#fp-clear").addEventListener("click", () => { delete state.filters[id]; state.pageIndex = 0; hideMenus(); render(); });
+  }
+
+  function openDialog(index) {
+    const row = RAW[index];
+    state.detailIndex = index;
+    $("#dlg-sub").textContent = `第 ${index + 1} 行的全部字段`;
+    $("#dlg-kv").innerHTML = COLS.map(c => `<div class="row"><span class="k">${c.label}</span><span class="v">${rawText(c, row)}</span></div>`).join("");
+    $("#overlay").style.display = "flex";
+  }
+  function closeDialog() { $("#overlay").style.display = "none"; }
+
+  document.addEventListener("click", e => {
+    if (!e.target.closest("#menu") && !e.target.closest("#filter-panel") && !e.target.closest("[data-colmenu]")) hideMenus();
+  });
+  $("#filter-panel").addEventListener("click", e => e.stopPropagation());
+  $("#overlay").addEventListener("click", e => { if (e.target === $("#overlay")) closeDialog(); });
+  document.addEventListener("keydown", e => { if (e.key === "Escape") { hideMenus(); closeDialog(); } });
+
+  render();
+</script>
+</body>
+</html>

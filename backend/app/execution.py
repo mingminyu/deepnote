@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -33,7 +34,11 @@ _SESSION_LOCK = threading.Lock()
 _EXEC_LOCKS: dict[int, threading.Lock] = {}
 _EXEC_LOCK_GUARD = threading.Lock()
 
-_SQL_MAX_ROWS = 1000
+# SQL 单元默认自动追加 LIMIT 500；解除限制后仍保留一个展示上限，
+# 避免误执行无 LIMIT 的大查询把浏览器与后端内存打满。
+_SQL_DEFAULT_LIMIT = 500
+_SQL_MAX_ROWS = 10000
+_SQL_LIMIT_RE = re.compile(r"\blimit\b", re.IGNORECASE)
 
 
 def _timestamp() -> str:
@@ -343,6 +348,23 @@ def _sql_value(value: Any) -> Any:
     return str(value)
 
 
+def _has_sql_limit(statement: str) -> bool:
+    """Detect an explicit LIMIT outside comments and string literals."""
+    cleaned = re.sub(r"--[^\n]*", " ", statement)
+    cleaned = re.sub(r"/\*.*?\*/", " ", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"'(?:''|[^'])*'", "''", cleaned)
+    return bool(_SQL_LIMIT_RE.search(cleaned))
+
+
+def _prepare_sql(statement: str, unlimited_rows: bool) -> tuple[str, int | None]:
+    """Return the SQL to run and the auto-applied LIMIT (if any)."""
+    text = statement.strip().rstrip(";").rstrip()
+    if not unlimited_rows and not _has_sql_limit(text):
+        # 换行追加，避免原语句末尾的 -- 行注释把 LIMIT 吞掉。
+        return f"{text}\nLIMIT {_SQL_DEFAULT_LIMIT}", _SQL_DEFAULT_LIMIT
+    return text, None
+
+
 def _sql_error(stage: str, message: str, retries: int) -> dict[str, Any]:
     return {
         "ok": False,
@@ -350,6 +372,8 @@ def _sql_error(stage: str, message: str, retries: int) -> dict[str, Any]:
         "rows": [],
         "row_count": 0,
         "truncated": False,
+        "max_rows": _SQL_MAX_ROWS,
+        "applied_limit": None,
         "elapsed_ms": 0,
         "finished_at": _timestamp(),
         "explain_ok": False,
@@ -363,6 +387,7 @@ def execute_sql(
     statement: str,
     explain: bool = True,
     max_retries: int = 3,
+    unlimited_rows: bool = False,
 ) -> dict[str, Any]:
     """Run a SQL cell against an Impala/Hive data source via impyla."""
     source_type = ds_row["type"]
@@ -418,18 +443,24 @@ def execute_sql(
         except Exception as exc:
             return _sql_error("connect", str(exc), retries)
 
+        prepared, applied_limit = _prepare_sql(statement, unlimited_rows)
+        effective_max_rows = applied_limit or _SQL_MAX_ROWS
+        fetched: list[list[Any]] = []
+
         def run(statement_text: str) -> tuple[list[str], list[list[Any]]]:
             cursor.execute(statement_text)
+            fetched.clear()
             if not cursor.description:
                 return [], []
             columns = [str(column[0]) for column in cursor.description]
-            rows = [
-                [_sql_value(cell) for cell in row] for row in cursor.fetchall()
-            ]
-            return columns, rows
+            fetched.extend(
+                [_sql_value(cell) for cell in row]
+                for row in cursor.fetchmany(effective_max_rows + 1)
+            )
+            return columns, fetched
 
         if explain:
-            preflight = statement.strip().rstrip(";")
+            preflight = prepared
             while True:
                 try:
                     run("EXPLAIN " + preflight)
@@ -455,9 +486,11 @@ def execute_sql(
         return {
             "ok": True,
             "columns": columns,
-            "rows": rows[:_SQL_MAX_ROWS],
-            "row_count": len(rows),
-            "truncated": len(rows) > _SQL_MAX_ROWS,
+            "rows": rows[:effective_max_rows],
+            "row_count": len(rows[:effective_max_rows]),
+            "truncated": len(rows) > effective_max_rows,
+            "max_rows": effective_max_rows,
+            "applied_limit": applied_limit,
             "elapsed_ms": elapsed_ms,
             "finished_at": _timestamp(),
             "explain_ok": explain,

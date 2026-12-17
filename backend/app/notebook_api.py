@@ -993,7 +993,13 @@ def run_sql_cell(
 ):
     with connect() as conn:
         data_source = load_visible_data_source(conn, user, body.data_source_id)
-    return execute_sql(data_source, body.sql, body.explain, body.max_retries)
+    return execute_sql(
+        data_source,
+        body.sql,
+        body.explain,
+        body.max_retries,
+        body.unlimited_rows,
+    )
 
 
 @router.post("/notebooks/dirs", status_code=status.HTTP_201_CREATED)

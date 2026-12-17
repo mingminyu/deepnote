@@ -152,3 +152,4 @@ class SqlExecRequest(BaseModel):
     sql: str
     explain: bool = True
     max_retries: int = 3
+    unlimited_rows: bool = False

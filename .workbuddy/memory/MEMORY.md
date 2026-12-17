@@ -42,6 +42,7 @@
 - 菜单为 `workspace.analysis`（`/workspace/analysis/`），笔记按 owner 隔离，管理员也不跨用户访问。
 - 后端分析路由在 `backend/app/notebook_api.py`，由 `api.py` 末尾 include，因此其 `APIRouter` 不能再带 `/api` prefix；执行引擎为 `execution.py` + `kernel_runner.py`，每个笔记一个常驻 Python 子进程，变量跨单元保留。
 - SQL 仅支持 Impala / Hive 经 impyla，EXPLAIN 预检 + 默认 3 次重试 + 结构化结果；其他类型返回明确不支持错误。
+- SQL 行数：单元字段 `unlimitedRows`（默认 false）。关闭时后端 `_prepare_sql()` 检测 SQL 未显式写 LIMIT（排除注释/字符串）则在末尾换行追加 `LIMIT 500`，EXPLAIN 用同一语句；开启时不追加，服务端用 `fetchmany(上限+1)` 最多展示 10000 行。结果新增 `max_rows` / `applied_limit`，前端结果栏展示「已自动 LIMIT 500」与截断上限；`POST /api/notebooks/execute/sql` 入参为 `unlimited_rows`。
 - 删除目录/笔记为软删除进垃圾箱（deleted_at，保留 10 天惰性清理）；同名唯一仅约束未删除行（局部唯一索引 uq_*_sibling）；恢复目录连带同批子树、父已删则到根、同名自动（2）后缀；/notebooks/trash 等静态路由必须定义在 /notebooks/{id} 之前。
 - 前端调用 `api()` 的路径必须自带 `/api` 前缀（函数不会自动补），否则静态兜底返回 HTML；版本快照中的 cells 必须存解析后的数组，不能存 DB 里的 JSON 字符串，否则恢复后结构损坏。
 - 笔记保存只有一条入口 `persistNotebook()`（saveChainRef 串行队列），自动保存、flushSave、设置保存、重命名其他笔记都必须走它；新增 payload 字段要同时检查所有保存路径，避免并发 PUT 互相覆盖 width_mode/default_data_source_id。

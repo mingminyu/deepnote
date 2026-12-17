@@ -66,6 +66,8 @@ export interface SqlResult {
   rows: (string | number | boolean | null)[][];
   row_count: number;
   truncated: boolean;
+  max_rows?: number;
+  applied_limit?: number | null;
   elapsed_ms: number;
   finished_at: string;
   explain_ok: boolean;
@@ -79,6 +81,8 @@ export interface NotebookCell {
   source: string;
   explain: boolean;
   dataSourceId: number;
+  /** 开启后 SQL 未写 LIMIT 时不再自动追加 LIMIT 500。 */
+  unlimitedRows?: boolean;
   outputs: CellOutput[];
   executionCount: number | null;
   sqlResult?: SqlResult | null;
@@ -213,6 +217,7 @@ export function newCell(language: CellLanguage = "python"): NotebookCell {
     source: "",
     explain: true,
     dataSourceId: 0,
+    unlimitedRows: false,
     outputs: [],
     executionCount: null,
     sqlResult: null,
@@ -349,6 +354,7 @@ export function runSql(
   dataSourceId: number,
   sql: string,
   explain: boolean,
+  unlimitedRows: boolean,
   signal?: AbortSignal
 ) {
   return api<SqlResult>("/api/notebooks/execute/sql", {
@@ -358,6 +364,7 @@ export function runSql(
       sql,
       explain,
       max_retries: 3,
+      unlimited_rows: unlimitedRows,
     }),
     signal,
   });
