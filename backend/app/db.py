@@ -113,6 +113,13 @@ CREATE TABLE IF NOT EXISTS data_dictionary_tables (
     UNIQUE (database_name, table_name)
 );
 
+CREATE TABLE IF NOT EXISTS data_dictionary_categories (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL UNIQUE,
+    sort_order    INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS data_dictionary_fields (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id      INTEGER NOT NULL REFERENCES data_dictionary_tables(id) ON DELETE CASCADE,

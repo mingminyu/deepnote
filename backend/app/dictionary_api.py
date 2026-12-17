@@ -12,9 +12,16 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
-from .api import require
+from .api import load_visible_data_source, require
 from .db import connect, now_iso
-from .schemas import DictionaryFieldInput, DictionaryTableInput
+from .execution import describe_table
+from .schemas import (
+    DictionaryCategoryInput,
+    DictionaryCategoryUpdate,
+    DictionaryFieldInput,
+    DictionaryTableInput,
+    DescribeTableRequest,
+)
 
 router = APIRouter()
 DICTIONARY_MENU = "menu:workspace.dictionary"
@@ -123,6 +130,7 @@ def _replace_fields(
 def list_dictionary_tables(
     search: str = "",
     database: str = "",
+    category: str = "",
     user: dict[str, Any] = Depends(require("action:dataDictionary:view")),
 ) -> list[dict[str, Any]]:
     del user  # permission dependency already enforces access
@@ -138,6 +146,9 @@ def list_dictionary_tables(
     if database.strip():
         clauses.append("t.database_name = ?")
         params.append(database.strip())
+    if category.strip():
+        clauses.append("t.category = ?")
+        params.append(category.strip())
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     with connect() as conn:
         rows = conn.execute(
@@ -145,6 +156,120 @@ def list_dictionary_tables(
             params,
         ).fetchall()
         return [_table_public(row) for row in rows]
+
+
+@router.get("/data-dictionary/categories")
+def list_dictionary_categories(
+    user: dict[str, Any] = Depends(require("action:dataDictionary:view")),
+) -> list[dict[str, Any]]:
+    del user
+    with connect() as conn:
+        return [
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "sortOrder": row["sort_order"],
+            }
+            for row in conn.execute(
+                "SELECT id, name, sort_order FROM data_dictionary_categories "
+                "ORDER BY sort_order, id"
+            ).fetchall()
+        ]
+
+
+@router.post("/data-dictionary/categories", status_code=status.HTTP_201_CREATED)
+def create_dictionary_category(
+    body: DictionaryCategoryInput,
+    user: dict[str, Any] = Depends(require("action:dataDictionary:create")),
+) -> dict[str, Any]:
+    del user
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="分类名称不能为空")
+    with connect() as conn:
+        try:
+            cursor = conn.execute(
+                "INSERT INTO data_dictionary_categories (name, sort_order, created_at) "
+                "VALUES (?, ?, ?)",
+                (name, body.sort_order, now_iso()),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail=f"分类「{name}」已存在")
+        return {
+            "id": int(cursor.lastrowid),
+            "name": name,
+            "sortOrder": body.sort_order,
+        }
+
+
+@router.put("/data-dictionary/categories/{category_id}")
+def update_dictionary_category(
+    category_id: int,
+    body: DictionaryCategoryUpdate,
+    user: dict[str, Any] = Depends(require("action:dataDictionary:edit")),
+) -> dict[str, Any]:
+    del user
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="分类名称不能为空")
+    with connect() as conn:
+        current = conn.execute(
+            "SELECT id FROM data_dictionary_categories WHERE id = ?", (category_id,)
+        ).fetchone()
+        if current is None:
+            raise HTTPException(status_code=404, detail="分类不存在")
+        old = conn.execute(
+            "SELECT name FROM data_dictionary_categories WHERE id = ?", (category_id,)
+        ).fetchone()["name"]
+        try:
+            conn.execute(
+                "UPDATE data_dictionary_categories SET name = ?, sort_order = ? WHERE id = ?",
+                (name, body.sort_order, category_id),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail=f"分类「{name}」已存在")
+        # Keep tables referencing the old category string in sync.
+        conn.execute(
+            "UPDATE data_dictionary_tables SET category = ?, updated_at = ? "
+            "WHERE category = ?",
+            (name, now_iso(), old),
+        )
+        return {"id": category_id, "name": name, "sortOrder": body.sort_order}
+
+
+@router.delete("/data-dictionary/categories/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_dictionary_category(
+    category_id: int,
+    user: dict[str, Any] = Depends(require("action:dataDictionary:delete")),
+) -> Response:
+    del user
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT name FROM data_dictionary_categories WHERE id = ?", (category_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="分类不存在")
+        # Clear the category on tables that used it, so no dangling labels remain.
+        conn.execute(
+            "UPDATE data_dictionary_tables SET category = '', updated_at = ? WHERE category = ?",
+            (now_iso(), row["name"]),
+        )
+        conn.execute("DELETE FROM data_dictionary_categories WHERE id = ?", (category_id,))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/data-dictionary/describe")
+def describe_dictionary_table(
+    body: DescribeTableRequest,
+    user: dict[str, Any] = Depends(require("action:dataDictionary:create")),
+) -> dict[str, Any]:
+    """Preview a table's columns via DESCRIBE for the add-table dialog."""
+    with connect() as conn:
+        data_source = load_visible_data_source(conn, user, body.data_source_id)
+    result = describe_table(data_source, body.database_name, body.table_name)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "DESCRIBE 失败")
+    return result
 
 
 @router.get("/data-dictionary/databases")
@@ -188,26 +313,26 @@ def create_dictionary_table(
     ts = now_iso()
     with connect() as conn:
         try:
-        cursor = conn.execute(
-            "INSERT INTO data_dictionary_tables "
-            "(database_name, table_name, category, table_owner, description, "
-            "is_partition, latest_partition, earliest_partition, "
-            "owner_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                database_name,
-                table_name,
-                body.category.strip(),
-                body.table_owner.strip(),
-                body.description.strip(),
-                int(body.is_partition),
-                body.latest_partition.strip(),
-                body.earliest_partition.strip(),
-                user["id"],
-                ts,
-                ts,
-            ),
-        )
+            cursor = conn.execute(
+                "INSERT INTO data_dictionary_tables "
+                "(database_name, table_name, category, table_owner, description, "
+                "is_partition, latest_partition, earliest_partition, "
+                "owner_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    database_name,
+                    table_name,
+                    body.category.strip(),
+                    body.table_owner.strip(),
+                    body.description.strip(),
+                    int(body.is_partition),
+                    body.latest_partition.strip(),
+                    body.earliest_partition.strip(),
+                    user["id"],
+                    ts,
+                    ts,
+                ),
+            )
         except sqlite3.IntegrityError:
             raise HTTPException(
                 status_code=409, detail=f"库表 {database_name}.{table_name} 已存在"

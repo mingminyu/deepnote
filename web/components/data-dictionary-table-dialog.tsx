@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Loader2, Plus, Trash2 } from "lucide-react";
+import { Loader2, Plus, ScanSearch, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   Table,
   TableBody,
   TableCell,
@@ -24,10 +31,15 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { ApiError } from "@/lib/api";
+import type { DataSourceOption } from "@/lib/data-sources";
+import { getSqlDataSources } from "@/lib/notebooks";
 import {
   createDictionaryTable,
+  describeDictionaryTable,
+  listDictionaryCategories,
   newDictionaryField,
   updateDictionaryTable,
+  type DictionaryCategory,
   type DictionaryField,
   type DictionaryTable,
 } from "@/lib/data-dictionary";
@@ -56,6 +68,11 @@ export function DataDictionaryTableDialog({
   const [fields, setFields] = React.useState<DictionaryField[]>([]);
   const [saving, setSaving] = React.useState(false);
 
+  const [categories, setCategories] = React.useState<DictionaryCategory[]>([]);
+  const [dataSources, setDataSources] = React.useState<DataSourceOption[]>([]);
+  const [sourceId, setSourceId] = React.useState("");
+  const [describing, setDescribing] = React.useState(false);
+
   React.useEffect(() => {
     if (!open) return;
     setDatabaseName(table?.databaseName ?? "");
@@ -69,12 +86,56 @@ export function DataDictionaryTableDialog({
     setFields(
       table?.fields?.length ? table.fields.map((field) => ({ ...field })) : []
     );
+    setSourceId("");
+    listDictionaryCategories()
+      .then(setCategories)
+      .catch(() => setCategories([]));
+    getSqlDataSources()
+      .then(setDataSources)
+      .catch(() => setDataSources([]));
   }, [open, table]);
 
   function patchField(index: number, patch: Partial<DictionaryField>) {
     setFields((current) =>
       current.map((field, i) => (i === index ? { ...field, ...patch } : field))
     );
+  }
+
+  async function handleDescribe() {
+    const name = tableName.trim();
+    if (!name) {
+      toast.error("请先输入表名");
+      return;
+    }
+    if (!sourceId) {
+      toast.error("请选择 Impala / Hive 数据源");
+      return;
+    }
+    setDescribing(true);
+    try {
+      const result = await describeDictionaryTable({
+        data_source_id: Number(sourceId),
+        database_name: databaseName.trim(),
+        table_name: name,
+      });
+      const nextFields: DictionaryField[] = result.fields
+        .filter((field) => !field.is_partition)
+        .map((field) => ({
+          ...newDictionaryField(),
+          fieldName: field.field_name,
+          fieldType: field.field_type,
+          description: field.description,
+        }));
+      setFields(nextFields);
+      if (result.description) setDescription(result.description);
+      const hasPartition = result.fields.some((field) => field.is_partition);
+      if (hasPartition) setIsPartition(true);
+      toast.success(`已获取 ${nextFields.length} 个字段`);
+    } catch (error) {
+      toast.error(error instanceof ApiError ? error.message : "获取表结构失败");
+    } finally {
+      setDescribing(false);
+    }
   }
 
   async function handleSave() {
@@ -139,34 +200,104 @@ export function DataDictionaryTableDialog({
         <DialogHeader>
           <DialogTitle>{table ? "编辑库表" : "添加库表"}</DialogTitle>
           <DialogDescription>
-            手动登记库表与字段信息，保存后工作区内所有成员均可查看。
+            {table
+              ? "可修改库表信息与字段，保存后工作区内所有成员均可查看。"
+              : "选择 Impala / Hive 数据源并输入表名，点击「获取表结构」自动填充字段与表说明。"}
           </DialogDescription>
         </DialogHeader>
 
+        {!table && (
+          <div className="rounded-md border border-emerald-100 bg-emerald-50/50 p-3">
+            <div className="grid gap-3 sm:grid-cols-[1.2fr_1fr_1fr_auto]">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-600">数据源</label>
+                <Select value={sourceId} onValueChange={setSourceId}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择 Impala / Hive" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {dataSources.map((source) => (
+                      <SelectItem key={source.id} value={String(source.id)}>
+                        {source.name} · {source.host}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-600">库名</label>
+                <Input
+                  value={databaseName}
+                  placeholder="如 risk_db"
+                  onChange={(event) => setDatabaseName(event.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-600">表名</label>
+                <Input
+                  value={tableName}
+                  placeholder="如 t_customer"
+                  onChange={(event) => setTableName(event.target.value)}
+                />
+              </div>
+              <div className="flex items-end">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={describing}
+                  onClick={() => void handleDescribe()}
+                >
+                  {describing ? (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ScanSearch className="mr-1.5 h-3.5 w-3.5" />
+                  )}
+                  获取表结构
+                </Button>
+              </div>
+            </div>
+            <p className="mt-2 text-xs text-slate-500">
+              通过 DESCRIBE 自动读取字段名、类型、字段注释与表含义；获取后仍可手动调整下方字段。
+            </p>
+          </div>
+        )}
+
         <div className="grid gap-3 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-slate-600">库名</label>
-            <Input
-              value={databaseName}
-              placeholder="如 risk_db"
-              onChange={(event) => setDatabaseName(event.target.value)}
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-slate-600">表名</label>
-            <Input
-              value={tableName}
-              placeholder="如 t_customer"
-              onChange={(event) => setTableName(event.target.value)}
-            />
-          </div>
+          {table && (
+            <>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-600">库名</label>
+                <Input
+                  value={databaseName}
+                  placeholder="如 risk_db"
+                  onChange={(event) => setDatabaseName(event.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-600">表名</label>
+                <Input
+                  value={tableName}
+                  placeholder="如 t_customer"
+                  onChange={(event) => setTableName(event.target.value)}
+                />
+              </div>
+            </>
+          )}
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-slate-600">分类</label>
-            <Input
-              value={category}
-              placeholder="如 客户/订单"
-              onChange={(event) => setCategory(event.target.value)}
-            />
+            <Select value={category || "__none__"} onValueChange={(v) => setCategory(v === "__none__" ? "" : v)}>
+              <SelectTrigger>
+                <SelectValue placeholder="选择分类" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">未分类</SelectItem>
+                {categories.map((item) => (
+                  <SelectItem key={item.id} value={item.name}>
+                    {item.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-slate-600">表归属</label>
@@ -176,9 +307,9 @@ export function DataDictionaryTableDialog({
               onChange={(event) => setTableOwner(event.target.value)}
             />
           </div>
-          <div className="space-y-1.5">
+          <div className="space-y-1.5 sm:col-span-2">
             <label className="text-xs font-medium text-slate-600">是否分区表</label>
-            <div className="flex items-center gap-2 pt-1">
+            <div className="flex items-center gap-2">
               <Checkbox
                 checked={isPartition}
                 onCheckedChange={(checked) => setIsPartition(checked === true)}
@@ -203,7 +334,7 @@ export function DataDictionaryTableDialog({
             />
           </div>
           <div className="space-y-1.5 sm:col-span-2">
-            <label className="text-xs font-medium text-slate-600">表说明</label>
+            <label className="text-xs font-medium text-slate-600">表说明 / 含义</label>
             <Input
               value={description}
               placeholder="简要描述该表的业务含义"
@@ -241,7 +372,7 @@ export function DataDictionaryTableDialog({
                 {fields.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={7} className="h-20 text-center text-xs text-slate-400">
-                      暂无字段，点击「添加字段」开始录入
+                      暂无字段，可通过「获取表结构」自动填充，或点击「添加字段」手动录入
                     </TableCell>
                   </TableRow>
                 ) : (

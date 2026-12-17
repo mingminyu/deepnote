@@ -174,3 +174,19 @@ class DictionaryTableInput(BaseModel):
     latest_partition: str = Field(default="", max_length=128)
     earliest_partition: str = Field(default="", max_length=128)
     fields: list[DictionaryFieldInput] = Field(default_factory=list)
+
+
+class DictionaryCategoryInput(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    sort_order: int = Field(default=0, ge=0)
+
+
+class DictionaryCategoryUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    sort_order: int = Field(default=0, ge=0)
+
+
+class DescribeTableRequest(BaseModel):
+    data_source_id: int
+    database_name: str = Field(default="", max_length=128)
+    table_name: str = Field(min_length=1, max_length=128)

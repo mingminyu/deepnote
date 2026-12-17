@@ -182,22 +182,8 @@ export function DataSourcesManager() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">数据源</h1>
-          <p className="text-sm text-muted-foreground">
-            管理自己的数据库连接，可授权其他用户使用；供任务跑批与 Notebook SQL 单元选择
-          </p>
-        </div>
-        {canCreate ? (
-          <Button size="sm" onClick={() => setFormSource(null)}>
-            <Plus className="h-4 w-4" /> 新增连接
-          </Button>
-        ) : null}
-      </div>
-
-      <div className="rounded-xl border bg-card shadow-sm">
-        <div className="flex flex-wrap items-center gap-3 border-b p-4">
+      <div className="rounded-xl border bg-card shadow-sm pt-2">
+        <div className="flex flex-wrap items-center gap-3 px-4 py-3">
           <div className="relative w-full sm:w-72">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
@@ -213,7 +199,14 @@ export function DataSourcesManager() {
             includeAll
             className="h-9 w-40"
           />
-          <div className="ml-auto text-xs text-muted-foreground">共 {rows.length} 条连接</div>
+          <div className="ml-auto flex items-center gap-3">
+            <span className="text-xs text-muted-foreground">共 {rows.length} 条连接</span>
+            {canCreate ? (
+              <Button size="sm" onClick={() => setFormSource(null)}>
+                <Plus className="h-4 w-4" /> 新增连接
+              </Button>
+            ) : null}
+          </div>
         </div>
 
         <Table>

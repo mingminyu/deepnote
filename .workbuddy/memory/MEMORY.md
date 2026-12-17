@@ -54,5 +54,7 @@
 
 - 菜单键 `menu:workspace.dictionary`（工作台二级，路径 `/workspace/dictionary/`），操作键 `action:dataDictionary:view|create|edit|delete`；普通用户默认全部具备，管理员短路全部。
 - 库表信息工作区内共享，存 `data_dictionary_tables` / `data_dictionary_fields`，分别按 `(database_name, table_name)`、`(table_id, field_name)` 唯一，字段按 `sort_order` 展示；保存整份替换字段，删表级联。
+- 分类存 `data_dictionary_categories`（name 唯一、sort_order 排序），CRUD 接口 `/api/data-dictionary/categories`；库表 `category` 存分类名字符串，重命名分类要同步 UPDATE 库表 category、删除分类要把库表 category 清空。前端分类为下拉选择，分类管理在 `data-dictionary-category-dialog.tsx`，列表支持按分类筛选。
+- 新增表支持 DESCRIBE 自动取数：`POST /api/data-dictionary/describe`（create 权限 + `load_visible_data_source` 校验可见）→ `execution.py::describe_table()` 执行 `DESCRIBE [db.]table` + `DESCRIBE FORMATTED` 取表级 Comment；解析 name/type/comment 三列，`# Partition Information`/`# Partitioning Information` 段后的列标 `is_partition=true`（前端过滤掉分区列并自动勾分区表）；连接参数由 `impala_connect_params()` 与 execute_sql 共用。仅 Impala/Hive 可用，缺驱动/连接失败返回 400。本机无 impyla，验证只能模拟驱动单测 + HTTP 路由/权限，真实取数要在内网装 impyla 的主机测。
 - 路由在 `backend/app/dictionary_api.py`，由 `api.py` 末尾 include，APIRouter 不带 `/api` prefix；请求体用 snake_case（`database_name` / `table_name` / `field_name` ...），响应对象用 camelCase。
-- 前端 `web/lib/data-dictionary.ts` 封装 API；`data-dictionary-manager.tsx` 负责列表/搜索/详情/删除，`data-dictionary-table-dialog.tsx` 用同一 Dialog 做新增与编辑。点击表名弹字段详情 Dialog。
+- 前端 `web/lib/data-dictionary.ts` 封装 API；`data-dictionary-manager.tsx` 负责列表/搜索/按库按分类筛选/详情/删除，`data-dictionary-table-dialog.tsx` 用同一 Dialog 做新增与编辑（新增含数据源选择 + 「获取表结构」，编辑回填分类与字段）。点击表名弹字段详情 Dialog。

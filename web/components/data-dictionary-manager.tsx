@@ -1,17 +1,20 @@
 "use client";
 
 import * as React from "react";
-import { Database, Loader2, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { Database, Loader2, Pencil, Plus, Search, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
+import { DataDictionaryCategoryDialog } from "@/components/data-dictionary-category-dialog";
 import { DataDictionaryTableDialog } from "@/components/data-dictionary-table-dialog";
 import { useSession } from "@/lib/auth";
 import { ApiError } from "@/lib/api";
 import {
   deleteDictionaryTable,
   getDictionaryTable,
+  listDictionaryCategories,
   listDictionaryDatabases,
   listDictionaryTables,
+  type DictionaryCategory,
   type DictionaryTable,
 } from "@/lib/data-dictionary";
 import { Badge } from "@/components/ui/badge";
@@ -50,9 +53,11 @@ export function DataDictionaryManager() {
 
   const [rows, setRows] = React.useState<DictionaryTable[]>([]);
   const [databases, setDatabases] = React.useState<string[]>([]);
+  const [categories, setCategories] = React.useState<DictionaryCategory[]>([]);
   const [search, setSearch] = React.useState("");
   const [debouncedSearch, setDebouncedSearch] = React.useState("");
   const [database, setDatabase] = React.useState("all");
+  const [category, setCategory] = React.useState("all");
   const [loading, setLoading] = React.useState(true);
   const [reloadKey, setReloadKey] = React.useState(0);
 
@@ -62,6 +67,7 @@ export function DataDictionaryManager() {
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<DictionaryTable | null>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const [categoryDialogOpen, setCategoryDialogOpen] = React.useState(false);
 
   const reload = React.useCallback(() => setReloadKey((value) => value + 1), []);
 
@@ -77,6 +83,7 @@ export function DataDictionaryManager() {
     listDictionaryTables({
       search: debouncedSearch,
       database: database === "all" ? "" : database,
+      category: category === "all" ? "" : category,
     })
       .then((result) => {
         if (active) setRows(result);
@@ -92,13 +99,20 @@ export function DataDictionaryManager() {
     return () => {
       active = false;
     };
-  }, [canView, debouncedSearch, database, reloadKey]);
+  }, [canView, debouncedSearch, database, category, reloadKey]);
 
   React.useEffect(() => {
     if (!canView) return;
     listDictionaryDatabases()
       .then(setDatabases)
       .catch(() => setDatabases([]));
+  }, [canView, reloadKey]);
+
+  React.useEffect(() => {
+    if (!canView) return;
+    listDictionaryCategories()
+      .then(setCategories)
+      .catch(() => setCategories([]));
   }, [canView, reloadKey]);
 
   async function openDetail(row: DictionaryTable) {
@@ -141,49 +155,65 @@ export function DataDictionaryManager() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">数据字典</h1>
-          <p className="text-sm text-slate-500">
-            手动登记库表与字段信息，点击表名查看字段详情
-          </p>
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-64">
+            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
+            <Input
+              className="pl-8"
+              placeholder="搜索库名、表名或说明"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+          </div>
+          <Select value={database} onValueChange={setDatabase}>
+            <SelectTrigger className="w-48">
+              <SelectValue placeholder="全部库" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部库</SelectItem>
+              {databases.map((name) => (
+                <SelectItem key={name} value={name}>
+                  {name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select value={category} onValueChange={setCategory}>
+            <SelectTrigger className="w-40">
+              <SelectValue placeholder="全部分类" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部分类</SelectItem>
+              {categories.map((item) => (
+                <SelectItem key={item.id} value={item.name}>
+                  {item.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <span className="text-xs text-slate-400">共 {rows.length} 张表</span>
         </div>
-        {canCreate && (
-          <Button
-            onClick={() => {
-              setFormTable(null);
-              setFormOpen(true);
-            }}
-          >
-            <Plus className="mr-1.5 h-4 w-4" /> 添加库表
-          </Button>
-        )}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative w-64">
-          <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
-          <Input
-            className="pl-8"
-            placeholder="搜索库名、表名或说明"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
+        <div className="flex flex-wrap items-center gap-2">
+          {canCreate && (
+            <Button
+              variant="outline"
+              onClick={() => setCategoryDialogOpen(true)}
+            >
+              <Settings2 className="mr-1.5 h-4 w-4" /> 管理分类
+            </Button>
+          )}
+          {canCreate && (
+            <Button
+              onClick={() => {
+                setFormTable(null);
+                setFormOpen(true);
+              }}
+            >
+              <Plus className="mr-1.5 h-4 w-4" /> 添加库表
+            </Button>
+          )}
         </div>
-        <Select value={database} onValueChange={setDatabase}>
-          <SelectTrigger className="w-48">
-            <SelectValue placeholder="全部库" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">全部库</SelectItem>
-            {databases.map((name) => (
-              <SelectItem key={name} value={name}>
-                {name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <span className="text-xs text-slate-400">共 {rows.length} 张表</span>
       </div>
 
       <div className="rounded-lg border bg-white">
@@ -297,6 +327,17 @@ export function DataDictionaryManager() {
         onOpenChange={setFormOpen}
         table={formTable}
         onSaved={reload}
+      />
+
+      <DataDictionaryCategoryDialog
+        open={categoryDialogOpen}
+        onOpenChange={setCategoryDialogOpen}
+        onChanged={() => {
+          reload();
+          listDictionaryCategories()
+            .then(setCategories)
+            .catch(() => setCategories([]));
+        }}
       />
 
       <Dialog open={detail !== null || detailLoading} onOpenChange={(open) => !open && setDetail(null)}>

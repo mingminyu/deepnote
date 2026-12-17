@@ -335,7 +335,7 @@ function SortableHeader({
 /**
  * SQL SELECT 结果表：TanStack Table + dnd kit。
  * 列头可拖拽排序；每列「更多」菜单支持升序 / 降序 / 该列专属筛选 / 隐藏；
- * 隐藏列在工具栏以标签保留，双击恢复；行首 Scan 图标点击弹窗展示整行数据。
+ * 隐藏列直接从表格移除（重新执行查询可恢复）；行首 Scan 图标点击弹窗展示整行数据。
  */
 export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSize: number }) {
   const columnIds = React.useMemo(
@@ -417,7 +417,6 @@ export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSi
   }
 
   const visibleHeaders = table.getHeaderGroups()[0]?.headers ?? [];
-  const hiddenColumns = table.getAllLeafColumns().filter((column) => !column.getIsVisible());
   const pageCount = table.getPageCount();
   const pageIndex = table.getState().pagination.pageIndex;
   const pageSize = table.getState().pagination.pageSize;
@@ -425,31 +424,8 @@ export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSi
 
   return (
     <div className="mt-2">
-      <div
-        className="flex flex-wrap items-center gap-2 text-slate-500"
-        style={{ fontSize: Math.max(10, fontSize - 2) }}
-      >
-        <span>
-          {filteredCount} 行 · 显示 {table.getVisibleLeafColumns().length}/{result.columns.length} 列
-          {filteredCount !== result.rows.length && ` （从 ${result.rows.length} 行筛选）`}
-        </span>
-        {hiddenColumns.length > 0 && (
-          <span className="flex items-center gap-1">
-            已隐藏：
-            {hiddenColumns.map((column) => (
-              <button
-                key={column.id}
-                type="button"
-                title="双击显示此列"
-                onDoubleClick={() => column.toggleVisibility(true)}
-                className="rounded border border-dashed border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-400 hover:border-emerald-400 hover:text-emerald-600"
-              >
-                {String(column.columnDef.header)}
-              </button>
-            ))}
-          </span>
-        )}
-        {columnFilters.length > 0 && (
+      {columnFilters.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-slate-500">
           <Button
             variant="ghost"
             size="sm"
@@ -458,8 +434,8 @@ export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSi
           >
             <X className="h-3 w-3" /> 清除全部筛选
           </Button>
-        )}
-      </div>
+        </div>
+      )}
 
       <div className="mt-1 max-h-80 overflow-auto rounded border border-slate-200">
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>

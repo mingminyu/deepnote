@@ -382,6 +382,148 @@ def _sql_error(stage: str, message: str, retries: int) -> dict[str, Any]:
     }
 
 
+def impala_connect_params(ds_row: Any) -> dict[str, Any]:
+    """Build impyla connection kwargs shared by SQL execution and DESCRIBE."""
+    extra: dict[str, Any] = {}
+    try:
+        extra = json.loads(ds_row["extra"] or "{}")
+    except json.JSONDecodeError:
+        extra = {}
+
+    source_type = ds_row["type"]
+    params: dict[str, Any] = {
+        "host": ds_row["host"],
+        "port": ds_row["port"],
+        "auth_mechanism": extra.get("auth_mechanism")
+        or ("NOSASL" if source_type == "hive" else "PLAIN"),
+    }
+    if ds_row["username"]:
+        params["user"] = ds_row["username"]
+    if ds_row["password_enc"]:
+        params["password"] = decrypt_password(ds_row["password_enc"])
+    if extra.get("database"):
+        params["database"] = extra["database"]
+    if extra.get("timeout"):
+        try:
+            params["timeout"] = int(extra["timeout"])
+        except (TypeError, ValueError):
+            pass
+    if extra.get("kerberos_service_name"):
+        params["kerberos_service_name"] = extra["kerberos_service_name"]
+    return params
+
+
+def describe_table(
+    ds_row: Any,
+    database_name: str,
+    table_name: str,
+) -> dict[str, Any]:
+    """Run `DESCRIBE [db.]table` and return column name/type/comment rows.
+
+    Used by the data dictionary to auto-fill fields from a real table. Only
+    Impala / Hive connections are supported (same driver as SQL cells).
+    """
+    source_type = ds_row["type"]
+    if source_type not in ("impala", "hive"):
+        return {
+            "ok": False,
+            "error": f"暂不支持 {source_type.upper()} 数据源；DESCRIBE 仅支持 Impala / Hive",
+        }
+    try:
+        from impala.dbapi import connect as impala_connect
+    except ImportError:
+        return {
+            "ok": False,
+            "error": "未安装 impyla，请在后端虚拟环境执行 pip install impyla 后重试",
+        }
+
+    database = (database_name or "").strip()
+    table = table_name.strip()
+    if not table:
+        return {"ok": False, "error": "表名不能为空"}
+    qualified = f"{database}.{table}" if database else table
+
+    connection = None
+    cursor = None
+    try:
+        try:
+            connection = impala_connect(**impala_connect_params(ds_row))
+            cursor = connection.cursor()
+        except Exception as exc:
+            return {"ok": False, "error": f"连接数据源失败：{exc}"}
+
+        try:
+            cursor.execute(f"DESCRIBE {qualified}")
+            columns = [str(column[0]) for column in (cursor.description or [])]
+            raw_rows = cursor.fetchall()
+        except Exception as exc:
+            return {"ok": False, "error": f"DESCRIBE {qualified} 失败：{exc}"}
+
+        # DESCRIBE returns three columns: name, type, comment. Hive appends a
+        # "# Partition Information" section with repeated partition columns;
+        # detect it to flag partition columns and stop at the detail section.
+        fields: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        in_partition_section = False
+        for row in raw_rows:
+            values = [_sql_value(cell) for cell in row]
+            name = str(values[0]).strip() if len(values) > 0 and values[0] is not None else ""
+            if not name:
+                continue
+            if name.startswith("#"):
+                lowered = name.lower()
+                if "partition information" in lowered or "partitioning information" in lowered:
+                    in_partition_section = True
+                    continue
+                # "# Detailed Table Information" and other sections end columns.
+                break
+            key = name.lower()
+            if key in seen:
+                continue
+            data_type = str(values[1]).strip() if len(values) > 1 and values[1] is not None else ""
+            comment = str(values[2]).strip() if len(values) > 2 and values[2] is not None else ""
+            seen.add(key)
+            fields.append(
+                {
+                    "field_name": name,
+                    "field_type": data_type,
+                    "description": comment,
+                    "is_partition": in_partition_section,
+                }
+            )
+
+        # Fetch table-level comment via DESCRIBE FORMATTED (best effort).
+        description = ""
+        try:
+            cursor.execute(f"DESCRIBE FORMATTED {qualified}")
+            for row in cursor.fetchall():
+                values = [_sql_value(cell) for cell in row]
+                key = str(values[0]).strip() if values and values[0] is not None else ""
+                if key.lower() in ("comment:", "comment") and len(values) > 1:
+                    description = str(values[1]).strip() if values[1] is not None else ""
+                    break
+        except Exception:
+            pass
+
+        return {
+            "ok": True,
+            "columns": columns,
+            "fields": fields,
+            "description": description,
+        }
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+
 def execute_sql(
     ds_row: Any,
     statement: str,
@@ -406,31 +548,7 @@ def execute_sql(
             0,
         )
 
-    extra: dict[str, Any] = {}
-    try:
-        extra = json.loads(ds_row["extra"] or "{}")
-    except json.JSONDecodeError:
-        extra = {}
-
-    params: dict[str, Any] = {
-        "host": ds_row["host"],
-        "port": ds_row["port"],
-        "auth_mechanism": extra.get("auth_mechanism")
-        or ("NOSASL" if source_type == "hive" else "PLAIN"),
-    }
-    if ds_row["username"]:
-        params["user"] = ds_row["username"]
-    if ds_row["password_enc"]:
-        params["password"] = decrypt_password(ds_row["password_enc"])
-    if extra.get("database"):
-        params["database"] = extra["database"]
-    if extra.get("timeout"):
-        try:
-            params["timeout"] = int(extra["timeout"])
-        except (TypeError, ValueError):
-            pass
-    if extra.get("kerberos_service_name"):
-        params["kerberos_service_name"] = extra["kerberos_service_name"]
+    params = impala_connect_params(ds_row)
 
     retries = 0
     connection = None

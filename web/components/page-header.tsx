@@ -45,7 +45,7 @@ export function PageHeader() {
               </>
             ) : (
               <BreadcrumbItem>
-                <BreadcrumbPage>概览</BreadcrumbPage>
+                <BreadcrumbPage>Deepnote</BreadcrumbPage>
               </BreadcrumbItem>
             )}
           </BreadcrumbList>
