@@ -15,7 +15,12 @@ export interface DictionaryTable {
   id: number;
   databaseName: string;
   tableName: string;
+  category: string;
+  tableOwner: string;
   description: string;
+  isPartition: boolean;
+  latestPartition: string;
+  earliestPartition: string;
   ownerName: string;
   fieldCount: number;
   createdAt: string;

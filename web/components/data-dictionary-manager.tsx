@@ -190,25 +190,30 @@ export function DataDictionaryManager() {
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className="w-40">库名</TableHead>
-              <TableHead className="w-48">表名</TableHead>
+              <TableHead className="w-32">库名</TableHead>
+              <TableHead className="w-40">表名</TableHead>
+              <TableHead className="w-28">分类</TableHead>
+              <TableHead className="w-28">表归属</TableHead>
+              <TableHead className="w-20 text-center">分区</TableHead>
+              <TableHead className="w-28">最新分区</TableHead>
+              <TableHead className="w-28">最早分区</TableHead>
               <TableHead>说明</TableHead>
-              <TableHead className="w-24 text-center">字段数</TableHead>
-              <TableHead className="w-28">创建人</TableHead>
-              <TableHead className="w-36">更新时间</TableHead>
-              <TableHead className="w-24 text-right">操作</TableHead>
+              <TableHead className="w-20 text-center">字段数</TableHead>
+              <TableHead className="w-24">创建人</TableHead>
+              <TableHead className="w-32">更新时间</TableHead>
+              <TableHead className="w-20 text-right">操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {loading ? (
               <TableRow>
-                <TableCell colSpan={7} className="h-24 text-center text-sm text-slate-400">
+                <TableCell colSpan={12} className="h-24 text-center text-sm text-slate-400">
                   <Loader2 className="mr-1.5 inline h-4 w-4 animate-spin" /> 加载中…
                 </TableCell>
               </TableRow>
             ) : rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="h-32 text-center">
+                <TableCell colSpan={12} className="h-32 text-center">
                   <Database className="mx-auto h-8 w-8 text-slate-300" />
                   <p className="mt-2 text-sm text-slate-500">暂无库表</p>
                   <p className="text-xs text-slate-400">点击「添加库表」开始登记</p>
@@ -226,6 +231,21 @@ export function DataDictionaryManager() {
                     >
                       {row.tableName}
                     </button>
+                  </TableCell>
+                  <TableCell className="text-sm text-slate-600">{row.category || "—"}</TableCell>
+                  <TableCell className="text-sm text-slate-600">{row.tableOwner || "—"}</TableCell>
+                  <TableCell className="text-center">
+                    {row.isPartition ? (
+                      <Badge variant="secondary" className="font-normal">是</Badge>
+                    ) : (
+                      <span className="text-xs text-slate-300">—</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-slate-400">
+                    {row.latestPartition || "—"}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-slate-400">
+                    {row.earliestPartition || "—"}
                   </TableCell>
                   <TableCell className="max-w-md truncate text-sm text-slate-600">
                     {row.description || "—"}

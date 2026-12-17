@@ -167,5 +167,10 @@ class DictionaryFieldInput(BaseModel):
 class DictionaryTableInput(BaseModel):
     database_name: str = Field(min_length=1, max_length=128)
     table_name: str = Field(min_length=1, max_length=128)
+    category: str = Field(default="", max_length=255)
+    table_owner: str = Field(default="", max_length=255)
     description: str = Field(default="", max_length=1000)
+    is_partition: bool = False
+    latest_partition: str = Field(default="", max_length=128)
+    earliest_partition: str = Field(default="", max_length=128)
     fields: list[DictionaryFieldInput] = Field(default_factory=list)

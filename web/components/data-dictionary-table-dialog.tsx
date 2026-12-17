@@ -47,7 +47,12 @@ export function DataDictionaryTableDialog({
 }: Props) {
   const [databaseName, setDatabaseName] = React.useState("");
   const [tableName, setTableName] = React.useState("");
+  const [category, setCategory] = React.useState("");
+  const [tableOwner, setTableOwner] = React.useState("");
   const [description, setDescription] = React.useState("");
+  const [isPartition, setIsPartition] = React.useState(false);
+  const [latestPartition, setLatestPartition] = React.useState("");
+  const [earliestPartition, setEarliestPartition] = React.useState("");
   const [fields, setFields] = React.useState<DictionaryField[]>([]);
   const [saving, setSaving] = React.useState(false);
 
@@ -55,7 +60,12 @@ export function DataDictionaryTableDialog({
     if (!open) return;
     setDatabaseName(table?.databaseName ?? "");
     setTableName(table?.tableName ?? "");
+    setCategory(table?.category ?? "");
+    setTableOwner(table?.tableOwner ?? "");
     setDescription(table?.description ?? "");
+    setIsPartition(table?.isPartition ?? false);
+    setLatestPartition(table?.latestPartition ?? "");
+    setEarliestPartition(table?.earliestPartition ?? "");
     setFields(
       table?.fields?.length ? table.fields.map((field) => ({ ...field })) : []
     );
@@ -90,7 +100,12 @@ export function DataDictionaryTableDialog({
     const payload = {
       database_name: db,
       table_name: name,
+      category: category.trim(),
+      table_owner: tableOwner.trim(),
       description: description.trim(),
+      is_partition: isPartition,
+      latest_partition: latestPartition.trim(),
+      earliest_partition: earliestPartition.trim(),
       fields: fields.map((field) => ({
         field_name: field.fieldName.trim(),
         field_type: field.fieldType.trim(),
@@ -143,6 +158,48 @@ export function DataDictionaryTableDialog({
               value={tableName}
               placeholder="如 t_customer"
               onChange={(event) => setTableName(event.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-600">分类</label>
+            <Input
+              value={category}
+              placeholder="如 客户/订单"
+              onChange={(event) => setCategory(event.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-600">表归属</label>
+            <Input
+              value={tableOwner}
+              placeholder="如 信贷组"
+              onChange={(event) => setTableOwner(event.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-600">是否分区表</label>
+            <div className="flex items-center gap-2 pt-1">
+              <Checkbox
+                checked={isPartition}
+                onCheckedChange={(checked) => setIsPartition(checked === true)}
+              />
+              <span className="text-sm text-slate-600">是分区表</span>
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-600">最新分区</label>
+            <Input
+              value={latestPartition}
+              placeholder="如 20261217"
+              onChange={(event) => setLatestPartition(event.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-600">最早分区</label>
+            <Input
+              value={earliestPartition}
+              placeholder="如 20260101"
+              onChange={(event) => setEarliestPartition(event.target.value)}
             />
           </div>
           <div className="space-y-1.5 sm:col-span-2">

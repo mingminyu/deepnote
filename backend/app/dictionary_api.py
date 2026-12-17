@@ -32,7 +32,12 @@ def _table_public(row: Any) -> dict[str, Any]:
         "id": row["id"],
         "databaseName": row["database_name"],
         "tableName": row["table_name"],
+        "category": row["category"],
+        "tableOwner": row["table_owner"],
         "description": row["description"],
+        "isPartition": bool(row["is_partition"]),
+        "latestPartition": row["latest_partition"],
+        "earliestPartition": row["earliest_partition"],
         "ownerName": row["owner_name"] or "—",
         "fieldCount": row["field_count"],
         "createdAt": row["created_at"],
@@ -183,12 +188,26 @@ def create_dictionary_table(
     ts = now_iso()
     with connect() as conn:
         try:
-            cursor = conn.execute(
-                "INSERT INTO data_dictionary_tables "
-                "(database_name, table_name, description, owner_id, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (database_name, table_name, body.description.strip(), user["id"], ts, ts),
-            )
+        cursor = conn.execute(
+            "INSERT INTO data_dictionary_tables "
+            "(database_name, table_name, category, table_owner, description, "
+            "is_partition, latest_partition, earliest_partition, "
+            "owner_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                database_name,
+                table_name,
+                body.category.strip(),
+                body.table_owner.strip(),
+                body.description.strip(),
+                int(body.is_partition),
+                body.latest_partition.strip(),
+                body.earliest_partition.strip(),
+                user["id"],
+                ts,
+                ts,
+            ),
+        )
         except sqlite3.IntegrityError:
             raise HTTPException(
                 status_code=409, detail=f"库表 {database_name}.{table_name} 已存在"
@@ -219,8 +238,21 @@ def update_dictionary_table(
         try:
             conn.execute(
                 "UPDATE data_dictionary_tables SET database_name = ?, table_name = ?, "
-                "description = ?, updated_at = ? WHERE id = ?",
-                (database_name, table_name, body.description.strip(), now_iso(), table_id),
+                "category = ?, table_owner = ?, description = ?, "
+                "is_partition = ?, latest_partition = ?, earliest_partition = ?, "
+                "updated_at = ? WHERE id = ?",
+                (
+                    database_name,
+                    table_name,
+                    body.category.strip(),
+                    body.table_owner.strip(),
+                    body.description.strip(),
+                    int(body.is_partition),
+                    body.latest_partition.strip(),
+                    body.earliest_partition.strip(),
+                    now_iso(),
+                    table_id,
+                ),
             )
         except sqlite3.IntegrityError:
             raise HTTPException(

@@ -98,13 +98,18 @@ CREATE TABLE IF NOT EXISTS data_source_shares (
 -- list of fields saved as child rows. Entries are shared across all users who
 -- can see the menu; editing is controlled by action:dataDictionary:* keys.
 CREATE TABLE IF NOT EXISTS data_dictionary_tables (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    database_name TEXT NOT NULL,
-    table_name    TEXT NOT NULL,
-    description   TEXT NOT NULL DEFAULT '',
-    owner_id      INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    database_name  TEXT NOT NULL,
+    table_name     TEXT NOT NULL,
+    category       TEXT NOT NULL DEFAULT '',
+    table_owner    TEXT NOT NULL DEFAULT '',
+    description    TEXT NOT NULL DEFAULT '',
+    is_partition   INTEGER NOT NULL DEFAULT 0,
+    latest_partition TEXT NOT NULL DEFAULT '',
+    earliest_partition TEXT NOT NULL DEFAULT '',
+    owner_id       INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
     UNIQUE (database_name, table_name)
 );
 
@@ -350,6 +355,22 @@ def init_db() -> None:
                 "ALTER TABLE analysis_notebooks "
                 "ADD COLUMN font_size INTEGER NOT NULL DEFAULT 13"
             )
+
+        # Additive migrations for data_dictionary_tables created before the
+        # new fields (category, table_owner, is_partition, partitions) existed.
+        dd_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(data_dictionary_tables)").fetchall()
+        }
+        for col in (
+            ("category", "TEXT NOT NULL DEFAULT ''"),
+            ("table_owner", "TEXT NOT NULL DEFAULT ''"),
+            ("is_partition", "INTEGER NOT NULL DEFAULT 0"),
+            ("latest_partition", "TEXT NOT NULL DEFAULT ''"),
+            ("earliest_partition", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col[0] not in dd_columns:
+                conn.execute(f"ALTER TABLE data_dictionary_tables ADD COLUMN {col[0]} {col[1]}")
 
         for code, name, description in (
             ("admin", "管理员", "拥有全部菜单与操作权限"),
