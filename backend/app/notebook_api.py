@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -21,6 +21,7 @@ from .execution import (
     discover_kernels,
     execute_python,
     execute_sql,
+    interrupt_python,
     stop_session,
 )
 from .schemas import (
@@ -30,6 +31,10 @@ from .schemas import (
     AnalysisNotebookMove,
     AnalysisNotebookSave,
     AnalysisVersionCreate,
+    NotebookCommentDelete,
+    NotebookCommentWrite,
+    NotebookSharesUpdate,
+    PermissionRequestCreate,
     PythonExecRequest,
     SqlExecRequest,
 )
@@ -37,6 +42,16 @@ from .schemas import (
 # api.py already mounts this router under /api; no prefix here.
 router = APIRouter()
 ANALYSIS_PERMISSION = "menu:workspace.analysis"
+
+# Sharing levels are cumulative: a higher level includes everything below it.
+# The owner is treated as holding the highest level without a share row.
+PERMISSION_RANK = {"read": 1, "edit": 2, "copy": 3, "delete": 4}
+PERMISSION_LABELS = {
+    "read": "可阅读",
+    "edit": "可编辑",
+    "copy": "可复制",
+    "delete": "可删除",
+}
 
 # Items stay in the trash for this many days, then are purged automatically.
 TRASH_RETENTION_DAYS = 10
@@ -58,6 +73,13 @@ def _purge_expired_trash(conn) -> None:
     ).fetchall():
         conn.execute(
             "DELETE FROM analysis_versions WHERE notebook_id = ?", (row["id"],)
+        )
+        conn.execute(
+            "DELETE FROM analysis_notebook_shares WHERE notebook_id = ?", (row["id"],)
+        )
+        conn.execute(
+            "DELETE FROM analysis_notebook_permission_requests WHERE notebook_id = ?",
+            (row["id"],),
         )
     conn.execute(
         "DELETE FROM analysis_notebooks "
@@ -114,6 +136,39 @@ def _owned_notebook(conn, notebook_id: int, user_id: int) -> Any:
     if row is None:
         raise HTTPException(status_code=404, detail="笔记不存在")
     return row
+
+
+def _accessible_notebook(
+    conn, notebook_id: int, user_id: int, required: str = "read"
+) -> tuple[Any, str]:
+    """Resolve a notebook by ownership or an explicit share grant.
+
+    Returns the row plus the effective permission. Owners always hold the
+    highest level; other users need a share row with enough rank.
+    """
+    row = conn.execute(
+        "SELECT * FROM analysis_notebooks WHERE id = ? AND deleted_at IS NULL",
+        (notebook_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="笔记不存在")
+    if row["owner_id"] == user_id:
+        permission = "delete"
+    else:
+        share = conn.execute(
+            "SELECT permission FROM analysis_notebook_shares "
+            "WHERE notebook_id = ? AND user_id = ?",
+            (notebook_id, user_id),
+        ).fetchone()
+        if share is None:
+            raise HTTPException(status_code=403, detail="没有访问该笔记的权限")
+        permission = share["permission"]
+    if PERMISSION_RANK.get(permission, 0) < PERMISSION_RANK[required]:
+        raise HTTPException(
+            status_code=403,
+            detail=f"需要「{PERMISSION_LABELS[required]}」权限才能执行此操作",
+        )
+    return row, permission
 
 
 def _unique_sibling_name(
@@ -199,6 +254,20 @@ def _ensure_project_editable(conn, dir_id: int, user_id: int) -> None:
         )
 
 
+def _ensure_notebook_editable(conn, row: Any) -> None:
+    """Archived projects stay read-only for owners and shared users alike."""
+    if row["dir_id"] and _dir_archived(conn, row["dir_id"], row["owner_id"]):
+        raise HTTPException(
+            status_code=403, detail="项目已归档，解除归档后才能编辑"
+        )
+
+
+def _comment_stamp() -> str:
+    return (
+        datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    )
+
+
 WIDTH_MODES = {"default", "wide", "full"}
 FONT_SIZES = {12, 13, 14, 16, 18, 20}
 
@@ -221,7 +290,12 @@ def _default_cells() -> str:
     )
 
 
-def public_notebook(row: Any, with_cells: bool = True) -> dict[str, Any]:
+def public_notebook(
+    row: Any,
+    with_cells: bool = True,
+    permission: str | None = None,
+    owner_name: str | None = None,
+) -> dict[str, Any]:
     result: dict[str, Any] = {
         "id": row["id"],
         "dirId": row["dir_id"],
@@ -233,6 +307,11 @@ def public_notebook(row: Any, with_cells: bool = True) -> dict[str, Any]:
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
     }
+    if permission is not None:
+        result["permission"] = permission
+        result["isOwner"] = permission == "delete"
+    if owner_name is not None:
+        result["ownerName"] = owner_name
     if with_cells:
         try:
             result["cells"] = json.loads(row["cells"] or "[]")
@@ -329,6 +408,287 @@ def analysis_notebook_tree(
     }
 
 
+@router.get("/notebooks/shareable-users")
+def list_notebook_shareable_users(
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Active users that can receive a notebook grant, excluding the caller."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, username, name, department FROM users "
+            "WHERE is_active = 1 AND id != ? ORDER BY name, id",
+            (user["id"],),
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "username": row["username"],
+            "name": row["name"],
+            "department": row["department"],
+        }
+        for row in rows
+    ]
+
+
+@router.get("/notebooks/shared")
+def list_shared_notebooks(
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Notebooks explicitly shared with the current user, with effective level."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT n.id, n.dir_id, n.name, n.kernel, n.sort_order, n.updated_at, "
+            "s.permission, u.name AS owner_name "
+            "FROM analysis_notebook_shares s "
+            "JOIN analysis_notebooks n ON n.id = s.notebook_id "
+            "JOIN users u ON u.id = n.owner_id "
+            "WHERE s.user_id = ? AND n.deleted_at IS NULL "
+            "ORDER BY n.updated_at DESC, n.id",
+            (user["id"],),
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "dirId": row["dir_id"],
+            "name": row["name"],
+            "kernel": row["kernel"],
+            "sortOrder": row["sort_order"],
+            "updatedAt": row["updated_at"],
+            "permission": row["permission"],
+            "ownerName": row["owner_name"],
+        }
+        for row in rows
+    ]
+
+
+@router.get("/notebooks/{notebook_id}/shares")
+def list_notebook_shares(
+    notebook_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Only the owner can inspect who else has access to a notebook."""
+    with connect() as conn:
+        _owned_notebook(conn, notebook_id, user["id"])
+        rows = conn.execute(
+            "SELECT s.user_id, s.permission, u.username, u.name, u.department, "
+            "s.created_at, s.updated_at "
+            "FROM analysis_notebook_shares s JOIN users u ON u.id = s.user_id "
+            "WHERE s.notebook_id = ? ORDER BY u.id",
+            (notebook_id,),
+        ).fetchall()
+    return [
+        {
+            "userId": row["user_id"],
+            "username": row["username"],
+            "name": row["name"],
+            "department": row["department"],
+            "permission": row["permission"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+        for row in rows
+    ]
+
+
+@router.put("/notebooks/{notebook_id}/shares")
+def update_notebook_shares(
+    notebook_id: int,
+    body: NotebookSharesUpdate,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Replace the grant list. Omitting a user revokes their access."""
+    with connect() as conn:
+        _owned_notebook(conn, notebook_id, user["id"])
+        wanted: dict[int, str] = {}
+        for item in body.shares:
+            if item.user_id == user["id"]:
+                continue  # the owner always holds the highest level
+            if item.user_id not in wanted:
+                wanted[item.user_id] = item.permission
+        for user_id in wanted:
+            if conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+                raise HTTPException(status_code=404, detail="被授权用户不存在")
+        existing = {
+            row["user_id"]: row["permission"]
+            for row in conn.execute(
+                "SELECT user_id, permission FROM analysis_notebook_shares "
+                "WHERE notebook_id = ?",
+                (notebook_id,),
+            ).fetchall()
+        }
+        ts = now_iso()
+        for user_id in set(existing) - set(wanted):
+            conn.execute(
+                "DELETE FROM analysis_notebook_shares "
+                "WHERE notebook_id = ? AND user_id = ?",
+                (notebook_id, user_id),
+            )
+        for user_id, permission in wanted.items():
+            if user_id in existing:
+                if existing[user_id] != permission:
+                    conn.execute(
+                        "UPDATE analysis_notebook_shares "
+                        "SET permission = ?, updated_at = ? "
+                        "WHERE notebook_id = ? AND user_id = ?",
+                        (permission, ts, notebook_id, user_id),
+                    )
+            else:
+                conn.execute(
+                    "INSERT INTO analysis_notebook_shares "
+                    "(notebook_id, user_id, permission, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (notebook_id, user_id, permission, ts, ts),
+                )
+    return list_notebook_shares(notebook_id, user)
+
+
+# --------------------------------------------------------------------------- #
+# Permission requests: shared users ask the owner to raise their level.
+# --------------------------------------------------------------------------- #
+def _public_permission_request(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "notebookId": row["notebook_id"],
+        "userId": row["user_id"],
+        "username": row["username"],
+        "name": row["name"],
+        "department": row["department"],
+        "permission": row["permission"],
+        "message": row["message"],
+        "status": row["status"],
+        "createdAt": row["created_at"],
+        "resolvedAt": row["resolved_at"],
+    }
+
+
+_REQUEST_SELECT = (
+    "SELECT r.*, u.username, u.name, u.department "
+    "FROM analysis_notebook_permission_requests r "
+    "JOIN users u ON u.id = r.user_id "
+)
+
+
+@router.post("/notebooks/{notebook_id}/permission-requests")
+def create_permission_request(
+    notebook_id: int,
+    body: PermissionRequestCreate,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Ask the owner for edit / copy access to a notebook shared with you."""
+    with connect() as conn:
+        notebook, permission = _accessible_notebook(conn, notebook_id, user["id"], "read")
+        if notebook["owner_id"] == user["id"]:
+            raise HTTPException(status_code=400, detail="你是笔记所有者，无需申请权限")
+        if PERMISSION_RANK[permission] >= PERMISSION_RANK[body.permission]:
+            raise HTTPException(status_code=400, detail="你已具备该权限，无需重复申请")
+        now = now_iso()
+        pending = conn.execute(
+            "SELECT id FROM analysis_notebook_permission_requests "
+            "WHERE notebook_id = ? AND user_id = ? AND permission = ? AND status = 'pending'",
+            (notebook_id, user["id"], body.permission),
+        ).fetchone()
+        if pending is not None:
+            conn.execute(
+                "UPDATE analysis_notebook_permission_requests "
+                "SET message = ?, created_at = ? WHERE id = ?",
+                (body.message.strip(), now, pending["id"]),
+            )
+            request_id = pending["id"]
+        else:
+            request_id = conn.execute(
+                "INSERT INTO analysis_notebook_permission_requests "
+                "(notebook_id, user_id, permission, message, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'pending', ?)",
+                (notebook_id, user["id"], body.permission, body.message.strip(), now),
+            ).lastrowid
+        row = conn.execute(
+            _REQUEST_SELECT + "WHERE r.id = ?", (request_id,)
+        ).fetchone()
+    return _public_permission_request(row)
+
+
+@router.get("/notebooks/{notebook_id}/permission-requests")
+def list_permission_requests(
+    notebook_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Pending requests for a notebook; the owner alone can inspect them."""
+    with connect() as conn:
+        _owned_notebook(conn, notebook_id, user["id"])
+        rows = conn.execute(
+            _REQUEST_SELECT
+            + "WHERE r.notebook_id = ? AND r.status = 'pending' "
+            "ORDER BY r.created_at DESC, r.id DESC",
+            (notebook_id,),
+        ).fetchall()
+    return [_public_permission_request(row) for row in rows]
+
+
+def _resolve_permission_request(
+    notebook_id: int, request_id: int, decision: str, user: dict[str, Any]
+) -> list[dict[str, Any]]:
+    with connect() as conn:
+        _owned_notebook(conn, notebook_id, user["id"])
+        req = conn.execute(
+            "SELECT * FROM analysis_notebook_permission_requests "
+            "WHERE id = ? AND notebook_id = ? AND status = 'pending'",
+            (request_id, notebook_id),
+        ).fetchone()
+        if req is None:
+            raise HTTPException(status_code=404, detail="申请不存在或已处理")
+        if decision == "approved":
+            if conn.execute(
+                "SELECT 1 FROM users WHERE id = ?", (req["user_id"],)
+            ).fetchone() is None:
+                raise HTTPException(status_code=404, detail="申请人不存在")
+            now = now_iso()
+            share = conn.execute(
+                "SELECT permission FROM analysis_notebook_shares "
+                "WHERE notebook_id = ? AND user_id = ?",
+                (notebook_id, req["user_id"]),
+            ).fetchone()
+            if share is None:
+                conn.execute(
+                    "INSERT INTO analysis_notebook_shares "
+                    "(notebook_id, user_id, permission, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (notebook_id, req["user_id"], req["permission"], now, now),
+                )
+            elif PERMISSION_RANK[share["permission"]] < PERMISSION_RANK[req["permission"]]:
+                conn.execute(
+                    "UPDATE analysis_notebook_shares "
+                    "SET permission = ?, updated_at = ? "
+                    "WHERE notebook_id = ? AND user_id = ?",
+                    (req["permission"], now, notebook_id, req["user_id"]),
+                )
+        conn.execute(
+            "UPDATE analysis_notebook_permission_requests "
+            "SET status = ?, resolved_at = ?, resolved_by = ? WHERE id = ?",
+            (decision, now_iso(), user["id"], request_id),
+        )
+    return list_permission_requests(notebook_id, user)
+
+
+@router.post("/notebooks/{notebook_id}/permission-requests/{request_id}/approve")
+def approve_permission_request(
+    notebook_id: int,
+    request_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Grant the requested level (never downgrade an existing grant)."""
+    return _resolve_permission_request(notebook_id, request_id, "approved", user)
+
+
+@router.post("/notebooks/{notebook_id}/permission-requests/{request_id}/reject")
+def reject_permission_request(
+    notebook_id: int,
+    request_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Reject a pending request without changing any grant."""
+    return _resolve_permission_request(notebook_id, request_id, "rejected", user)
+
+
 # --------------------------------------------------------------------------- #
 # Trash: soft-deleted items are kept for TRASH_RETENTION_DAYS, then purged.
 # Static paths must be declared before /notebooks/{notebook_id}.
@@ -389,6 +749,13 @@ def empty_analysis_trash(
         ).fetchall():
             conn.execute(
                 "DELETE FROM analysis_versions WHERE notebook_id = ?", (row["id"],)
+            )
+            conn.execute(
+                "DELETE FROM analysis_notebook_shares WHERE notebook_id = ?", (row["id"],)
+            )
+            conn.execute(
+                "DELETE FROM analysis_notebook_permission_requests WHERE notebook_id = ?",
+                (row["id"],),
             )
         conn.execute(
             "DELETE FROM analysis_notebooks "
@@ -509,6 +876,13 @@ def purge_analysis_dir(
             conn.execute(
                 "DELETE FROM analysis_versions WHERE notebook_id = ?", (nb["id"],)
             )
+            conn.execute(
+                "DELETE FROM analysis_notebook_shares WHERE notebook_id = ?", (nb["id"],)
+            )
+            conn.execute(
+                "DELETE FROM analysis_notebook_permission_requests WHERE notebook_id = ?",
+                (nb["id"],),
+            )
             stop_session(nb["id"])
         conn.execute(
             "DELETE FROM analysis_notebooks "
@@ -576,6 +950,13 @@ def purge_analysis_notebook(
         conn.execute(
             "DELETE FROM analysis_versions WHERE notebook_id = ?", (notebook_id,)
         )
+        conn.execute(
+            "DELETE FROM analysis_notebook_shares WHERE notebook_id = ?", (notebook_id,)
+        )
+        conn.execute(
+            "DELETE FROM analysis_notebook_permission_requests WHERE notebook_id = ?",
+            (notebook_id,),
+        )
         conn.execute("DELETE FROM analysis_notebooks WHERE id = ?", (notebook_id,))
     stop_session(notebook_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -587,11 +968,22 @@ def run_python_cell(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
     with connect() as conn:
-        row = _owned_notebook(conn, body.notebook_id, user["id"])
+        row, _ = _accessible_notebook(conn, body.notebook_id, user["id"], "read")
     try:
         return execute_python(body.notebook_id, row["kernel"] or body.kernel, body.code)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/notebooks/{notebook_id}/interrupt")
+def interrupt_notebook_cell(
+    notebook_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Interrupt the running Python cell of an accessible notebook."""
+    with connect() as conn:
+        _, _ = _accessible_notebook(conn, notebook_id, user["id"], "read")
+    return {"interrupted": interrupt_python(notebook_id)}
 
 
 @router.post("/notebooks/execute/sql")
@@ -813,17 +1205,19 @@ def duplicate_analysis_notebook(
     notebook_id: int,
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
-    """Duplicate a notebook (cells / kernel / width / default data source) into the same project."""
+    """Duplicate a notebook into the caller's own space (copy permission)."""
     with connect() as conn:
-        source = _owned_notebook(conn, notebook_id, user["id"])
-        if source["dir_id"]:
-            _ensure_project_editable(conn, source["dir_id"], user["id"])
+        source, _ = _accessible_notebook(conn, notebook_id, user["id"], "copy")
+        _ensure_notebook_editable(conn, source)
+        # A shared user has no project in the owner's tree: the copy lands in
+        # their own root instead. Owners keep the original project.
+        target_dir = source["dir_id"] if source["owner_id"] == user["id"] else 0
         name = _unique_sibling_name(
             conn,
             "analysis_notebooks",
             user["id"],
             "dir_id",
-            source["dir_id"],
+            target_dir,
             f"{source['name']}（副本）",
         )
         ts = now_iso()
@@ -833,14 +1227,14 @@ def duplicate_analysis_notebook(
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 user["id"],
-                source["dir_id"],
+                target_dir,
                 name,
                 source["kernel"],
                 source["cells"],
                 source["width_mode"] or "default",
                 source["default_data_source_id"],
                 source["font_size"] if source["font_size"] in FONT_SIZES else 13,
-                _next_sort(conn, "analysis_notebooks", user["id"], "dir_id", source["dir_id"]),
+                _next_sort(conn, "analysis_notebooks", user["id"], "dir_id", target_dir),
                 ts,
                 ts,
             ),
@@ -857,8 +1251,15 @@ def get_analysis_notebook(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
     with connect() as conn:
-        row = _owned_notebook(conn, notebook_id, user["id"])
-    return public_notebook(row)
+        row, permission = _accessible_notebook(conn, notebook_id, user["id"], "read")
+        owner = conn.execute(
+            "SELECT name FROM users WHERE id = ?", (row["owner_id"],)
+        ).fetchone()
+    return public_notebook(
+        row,
+        permission=permission,
+        owner_name=owner["name"] if owner else None,
+    )
 
 
 @router.put("/notebooks/{notebook_id}")
@@ -876,12 +1277,12 @@ def save_analysis_notebook(
     if body.font_size not in FONT_SIZES:
         raise HTTPException(status_code=400, detail="字体大小设置无效")
     with connect() as conn:
-        row = _owned_notebook(conn, notebook_id, user["id"])
-        _ensure_project_editable(conn, row["dir_id"], user["id"])
+        row, permission = _accessible_notebook(conn, notebook_id, user["id"], "edit")
+        _ensure_notebook_editable(conn, row)
         unique = _unique_sibling_name(
             conn,
             "analysis_notebooks",
-            user["id"],
+            row["owner_id"],
             "dir_id",
             row["dir_id"],
             name,
@@ -905,7 +1306,101 @@ def save_analysis_notebook(
         updated = conn.execute(
             "SELECT * FROM analysis_notebooks WHERE id = ?", (notebook_id,)
         ).fetchone()
-    return public_notebook(updated)
+    return public_notebook(updated, permission=permission)
+
+
+@router.post("/notebooks/{notebook_id}/comments")
+def write_notebook_comment(
+    notebook_id: int,
+    body: NotebookCommentWrite,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Add or edit a comment. Read access is enough for every viewer."""
+    with connect() as conn:
+        row, _ = _accessible_notebook(conn, notebook_id, user["id"], "read")
+        try:
+            cells = json.loads(row["cells"] or "[]")
+        except json.JSONDecodeError:
+            cells = []
+        cell = next(
+            (
+                item
+                for item in cells
+                if isinstance(item, dict) and item.get("id") == body.cell_id
+            ),
+            None,
+        )
+        if cell is None:
+            raise HTTPException(status_code=404, detail="单元不存在")
+        comments = cell.setdefault("comments", [])
+        author = user.get("name") or user["username"]
+        if body.comment_id:
+            target = next(
+                (item for item in comments if item.get("id") == body.comment_id), None
+            )
+            if target is None:
+                raise HTTPException(status_code=404, detail="评论不存在")
+            if target.get("author") != author and row["owner_id"] != user["id"]:
+                raise HTTPException(status_code=403, detail="只能编辑自己的评论")
+            target["content"] = body.content
+            result = target
+        else:
+            result = {
+                "id": uuid.uuid4().hex,
+                "author": author,
+                "content": body.content,
+                "createdAt": _comment_stamp(),
+            }
+            comments.append(result)
+        conn.execute(
+            "UPDATE analysis_notebooks SET cells = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(cells, ensure_ascii=False), now_iso(), notebook_id),
+        )
+    return result
+
+
+@router.delete(
+    "/notebooks/{notebook_id}/comments", status_code=status.HTTP_204_NO_CONTENT
+)
+def delete_notebook_comment(
+    notebook_id: int,
+    body: NotebookCommentDelete,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Delete one's own comment; the notebook owner may delete any comment."""
+    with connect() as conn:
+        row, _ = _accessible_notebook(conn, notebook_id, user["id"], "read")
+        try:
+            cells = json.loads(row["cells"] or "[]")
+        except json.JSONDecodeError:
+            cells = []
+        cell = next(
+            (
+                item
+                for item in cells
+                if isinstance(item, dict) and item.get("id") == body.cell_id
+            ),
+            None,
+        )
+        if cell is None:
+            raise HTTPException(status_code=404, detail="单元不存在")
+        comments = cell.get("comments") or []
+        target = next(
+            (item for item in comments if item.get("id") == body.comment_id), None
+        )
+        if target is None:
+            raise HTTPException(status_code=404, detail="评论不存在")
+        author = user.get("name") or user["username"]
+        if target.get("author") != author and row["owner_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="只能删除自己的评论")
+        cell["comments"] = [
+            item for item in comments if item.get("id") != body.comment_id
+        ]
+        conn.execute(
+            "UPDATE analysis_notebooks SET cells = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(cells, ensure_ascii=False), now_iso(), notebook_id),
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/notebooks/{notebook_id}/move")
@@ -948,7 +1443,7 @@ def delete_analysis_notebook(
 ):
     """Move a notebook into the trash (soft delete, kept for 10 days)."""
     with connect() as conn:
-        _owned_notebook(conn, notebook_id, user["id"])
+        _accessible_notebook(conn, notebook_id, user["id"], "delete")
         conn.execute(
             "UPDATE analysis_notebooks SET deleted_at = ?, updated_at = ? "
             "WHERE id = ?",
@@ -967,8 +1462,8 @@ def create_notebook_version(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
     with connect() as conn:
-        row = _owned_notebook(conn, notebook_id, user["id"])
-        _ensure_project_editable(conn, row["dir_id"], user["id"])
+        row, _ = _accessible_notebook(conn, notebook_id, user["id"], "edit")
+        _ensure_notebook_editable(conn, row)
         version = _create_snapshot(conn, notebook_id, row, body.label.strip())
     return {"version": version, "createdAt": now_iso()}
 
@@ -979,7 +1474,7 @@ def list_notebook_versions(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
     with connect() as conn:
-        _owned_notebook(conn, notebook_id, user["id"])
+        _accessible_notebook(conn, notebook_id, user["id"], "read")
         rows = conn.execute(
             "SELECT version, label, is_auto, created_at FROM analysis_versions "
             "WHERE notebook_id = ? ORDER BY version DESC",
@@ -1003,8 +1498,8 @@ def restore_notebook_version(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
     with connect() as conn:
-        row = _owned_notebook(conn, notebook_id, user["id"])
-        _ensure_project_editable(conn, row["dir_id"], user["id"])
+        row, permission = _accessible_notebook(conn, notebook_id, user["id"], "edit")
+        _ensure_notebook_editable(conn, row)
         snapshot_row = conn.execute(
             "SELECT * FROM analysis_versions WHERE notebook_id = ? AND version = ?",
             (notebook_id, version),
@@ -1041,7 +1536,7 @@ def restore_notebook_version(
             "SELECT * FROM analysis_notebooks WHERE id = ?", (notebook_id,)
         ).fetchone()
     stop_session(notebook_id)
-    return public_notebook(updated)
+    return public_notebook(updated, permission=permission)
 
 
 @router.delete(
@@ -1054,7 +1549,7 @@ def delete_notebook_version(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
     with connect() as conn:
-        _owned_notebook(conn, notebook_id, user["id"])
+        _accessible_notebook(conn, notebook_id, user["id"], "edit")
         cursor = conn.execute(
             "DELETE FROM analysis_versions WHERE notebook_id = ? AND version = ?",
             (notebook_id, version),

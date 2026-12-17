@@ -26,16 +26,17 @@ from typing import Any
 
 GLOBALS: dict[str, Any] = {"__name__": "__analysis__"}
 _execution_count = 0
-_CELL_TIMEOUT = 60
+_executing = False
 
 
-def _timeout_handler(signum: int, frame: Any) -> None:
-    raise TimeoutError(f"单元执行超过 {_CELL_TIMEOUT} 秒，已中止")
+def _interrupt_handler(signum: int, frame: Any) -> None:
+    """SIGINT while a cell runs becomes KeyboardInterrupt; ignored when idle."""
+    if _executing:
+        raise KeyboardInterrupt()
 
 
-if hasattr(signal, "SIGALRM"):
-    signal.signal(signal.SIGALRM, _timeout_handler)
-
+if hasattr(signal, "SIGINT"):
+    signal.signal(signal.SIGINT, _interrupt_handler)
 
 def _error_payload(exc: BaseException) -> dict[str, str]:
     return {
@@ -54,16 +55,15 @@ def _clean_traceback(text: str) -> str:
 
 
 def handle(request: dict[str, Any]) -> dict[str, Any]:
-    global _execution_count
+    global _execution_count, _executing
     code = request.get("code", "")
     stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
     outputs: list[dict[str, Any]] = []
     error: dict[str, str] | None = None
     _execution_count += 1
     count = _execution_count
+    _executing = True
 
-    if hasattr(signal, "alarm"):
-        signal.alarm(_CELL_TIMEOUT)
     try:
         tree = ast.parse(code)
         last = tree.body[-1] if tree.body else None
@@ -87,8 +87,7 @@ def handle(request: dict[str, Any]) -> dict[str, Any]:
         error = _error_payload(exc)
         error["traceback"] = _clean_traceback(error["traceback"])
     finally:
-        if hasattr(signal, "alarm"):
-            signal.alarm(0)
+        _executing = False
 
     stdout = stdout_buf.getvalue()
     stderr = stderr_buf.getvalue()

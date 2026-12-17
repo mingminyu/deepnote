@@ -133,6 +133,7 @@ export default function NotebookCodeEditor({
   onChange,
   onFocus,
   onKeyDown,
+  readOnlyMessage = "归档状态下无法编辑",
 }: {
   value: string;
   language: CellLanguage;
@@ -141,6 +142,7 @@ export default function NotebookCodeEditor({
   onChange: (value: string) => void;
   onFocus?: () => void;
   onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
+  readOnlyMessage?: string;
 }) {
   // 行高随字号缩放（13px 时保持原 20px 行高），Monaco 需显式高度：按行数估算
   const lineHeight = Math.round(fontSize * 20 / 13);
@@ -162,7 +164,7 @@ export default function NotebookCodeEditor({
         loading={null}
         options={{
           readOnly: !editable,
-          readOnlyMessage: { value: "归档状态下无法编辑" },
+          readOnlyMessage: { value: readOnlyMessage },
           fontSize,
           lineHeight,
           fontFamily:

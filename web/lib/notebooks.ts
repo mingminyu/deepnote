@@ -14,6 +14,23 @@ export interface AnalysisDir {
   pinned: boolean;
 }
 
+/** 四档递进权限：阅读 < 编辑 < 复制 < 删除；所有者恒为最高档。 */
+export type NotebookPermission = "read" | "edit" | "copy" | "delete";
+
+export const PERMISSION_RANK: Record<NotebookPermission, number> = {
+  read: 1,
+  edit: 2,
+  copy: 3,
+  delete: 4,
+};
+
+export const PERMISSION_LABELS: Record<NotebookPermission, string> = {
+  read: "可阅读",
+  edit: "可编辑",
+  copy: "可复制",
+  delete: "可删除",
+};
+
 export interface NotebookMeta {
   id: number;
   dirId: number;
@@ -21,6 +38,8 @@ export interface NotebookMeta {
   kernel: string;
   sortOrder: number;
   updatedAt: string;
+  permission?: NotebookPermission;
+  ownerName?: string;
 }
 
 export interface CellComment {
@@ -87,11 +106,53 @@ export interface NotebookDetail {
   cells: NotebookCell[];
   createdAt: string;
   updatedAt: string;
+  permission?: NotebookPermission;
+  isOwner?: boolean;
+  ownerName?: string;
 }
 
 export interface TreePayload {
   dirs: AnalysisDir[];
   notebooks: NotebookMeta[];
+}
+
+export interface NotebookShareableUser {
+  id: number;
+  username: string;
+  name: string;
+  department: string;
+}
+
+export interface NotebookShare {
+  userId: number;
+  username: string;
+  name: string;
+  department: string;
+  permission: NotebookPermission;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedNotebook extends NotebookMeta {
+  ownerName: string;
+  permission: NotebookPermission;
+}
+
+/** 被共享用户可以申请的更高权限档位。 */
+export type RequestablePermission = "edit" | "copy";
+
+export interface PermissionRequest {
+  id: number;
+  notebookId: number;
+  userId: number;
+  username: string;
+  name: string;
+  department: string;
+  permission: RequestablePermission;
+  message: string;
+  status: "pending" | "approved" | "rejected";
+  createdAt: string;
+  resolvedAt: string | null;
 }
 
 export interface TrashDir {
@@ -161,6 +222,10 @@ export function newCell(language: CellLanguage = "python"): NotebookCell {
 
 export function getTree() {
   return api<TreePayload>("/api/notebooks/tree");
+}
+
+export function getSharedNotebooks() {
+  return api<SharedNotebook[]>("/api/notebooks/shared");
 }
 
 export function getNotebook(id: number) {
@@ -264,14 +329,28 @@ export function getSqlDataSources() {
   );
 }
 
-export function runPython(notebookId: number, code: string) {
+export function runPython(notebookId: number, code: string, signal?: AbortSignal) {
   return api<PythonRunResult>("/api/notebooks/execute/python", {
     method: "POST",
     body: JSON.stringify({ notebook_id: notebookId, code }),
+    signal,
   });
 }
 
-export function runSql(dataSourceId: number, sql: string, explain: boolean) {
+/** 中断指定笔记正在运行的 Python 单元（内核保持会话，变量不丢失）。 */
+export function interruptPython(notebookId: number) {
+  return api<{ interrupted: boolean }>(
+    `/api/notebooks/${notebookId}/interrupt`,
+    { method: "POST" }
+  );
+}
+
+export function runSql(
+  dataSourceId: number,
+  sql: string,
+  explain: boolean,
+  signal?: AbortSignal
+) {
   return api<SqlResult>("/api/notebooks/execute/sql", {
     method: "POST",
     body: JSON.stringify({
@@ -280,6 +359,7 @@ export function runSql(dataSourceId: number, sql: string, explain: boolean) {
       explain,
       max_retries: 3,
     }),
+    signal,
   });
 }
 
@@ -303,5 +383,93 @@ export function restoreVersion(notebookId: number, version: number) {
 export function deleteVersion(notebookId: number, version: number) {
   return api<void>(`/api/notebooks/${notebookId}/versions/${version}`, {
     method: "DELETE",
+  });
+}
+
+export function getShareableUsers() {
+  return api<NotebookShareableUser[]>("/api/notebooks/shareable-users");
+}
+
+/** 被共享用户向所有者申请更高权限。 */
+export function requestNotebookPermission(
+  notebookId: number,
+  permission: RequestablePermission,
+  message = ""
+) {
+  return api<PermissionRequest>(`/api/notebooks/${notebookId}/permission-requests`, {
+    method: "POST",
+    body: JSON.stringify({ permission, message }),
+  });
+}
+
+/** 所有者查看笔记的待处理权限申请。 */
+export function getPermissionRequests(notebookId: number) {
+  return api<PermissionRequest[]>(`/api/notebooks/${notebookId}/permission-requests`);
+}
+
+export function approvePermissionRequest(notebookId: number, requestId: number) {
+  return api<PermissionRequest[]>(
+    `/api/notebooks/${notebookId}/permission-requests/${requestId}/approve`,
+    { method: "POST" }
+  );
+}
+
+export function rejectPermissionRequest(notebookId: number, requestId: number) {
+  return api<PermissionRequest[]>(
+    `/api/notebooks/${notebookId}/permission-requests/${requestId}/reject`,
+    { method: "POST" }
+  );
+}
+
+export function getShares(notebookId: number) {
+  return api<NotebookShare[]>(`/api/notebooks/${notebookId}/shares`);
+}
+
+export function updateShares(
+  notebookId: number,
+  shares: { userId: number; permission: NotebookPermission }[]
+) {
+  return api<NotebookShare[]>(`/api/notebooks/${notebookId}/shares`, {
+    method: "PUT",
+    body: JSON.stringify({
+      shares: shares.map((item) => ({
+        user_id: item.userId,
+        permission: item.permission,
+      })),
+    }),
+  });
+}
+
+export function addNotebookComment(
+  notebookId: number,
+  cellId: string,
+  content: string
+) {
+  return api<CellComment>(`/api/notebooks/${notebookId}/comments`, {
+    method: "POST",
+    body: JSON.stringify({ cell_id: cellId, content }),
+  });
+}
+
+export function updateNotebookComment(
+  notebookId: number,
+  cellId: string,
+  commentId: string,
+  content: string
+) {
+  return api<CellComment>(`/api/notebooks/${notebookId}/comments`, {
+    method: "POST",
+    body: JSON.stringify({ cell_id: cellId, comment_id: commentId, content }),
+  });
+}
+
+export function deleteNotebookComment(
+  notebookId: number,
+  cellId: string,
+  commentId: string
+) {
+  return api<void>(`/api/notebooks/${notebookId}/comments`, {
+    method: "DELETE",
+    body: JSON.stringify({ cell_id: cellId, comment_id: commentId }),
   });
 }

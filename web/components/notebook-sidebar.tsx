@@ -21,7 +21,9 @@ import {
   PinOff,
   RotateCcw,
   Search,
+  Share2,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -49,11 +51,22 @@ import {
   getTrash,
   purgeDir,
   purgeNotebook,
+  requestNotebookPermission,
   restoreDir,
   restoreNotebook,
+  type RequestablePermission,
+  type SharedNotebook,
   type TrashPayload,
 } from "@/lib/notebooks";
-import type { AnalysisDir, NotebookMeta } from "@/lib/notebooks";
+import type {
+  AnalysisDir,
+  NotebookMeta,
+  NotebookPermission,
+} from "@/lib/notebooks";
+import {
+  PERMISSION_LABELS,
+  PERMISSION_RANK,
+} from "@/lib/notebooks";
 import { useConfirm } from "@/components/confirm-dialog";
 
 /** 垃圾箱保留天数（与后端 TRASH_RETENTION_DAYS 一致）。 */
@@ -70,6 +83,19 @@ function deletedTime(deletedAt: string): string {
   const date = new Date(deletedAt);
   const pad = (value: number) => String(value).padStart(2, "0");
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** 自己的笔记不带 permission 字段，视为拥有最高权限。 */
+function notebookCan(
+  notebook: NotebookMeta,
+  level: NotebookPermission
+): boolean {
+  if (!notebook.permission) return true;
+  return PERMISSION_RANK[notebook.permission] >= PERMISSION_RANK[level];
+}
+
+function isOwnNotebook(notebook: NotebookMeta): boolean {
+  return !notebook.permission;
 }
 
 function TrashDialog({
@@ -271,6 +297,7 @@ function TrashDialog({
 interface SidebarProps {
   dirs: AnalysisDir[];
   notebooks: NotebookMeta[];
+  sharedNotebooks: SharedNotebook[];
   activeId: number | null;
   activeDirId: number;
   expandedDirs: Set<number>;
@@ -293,6 +320,7 @@ interface SidebarProps {
   onRenameNotebook: (notebook: NotebookMeta, name: string) => void;
   onDuplicateNotebook: (notebook: NotebookMeta) => void;
   onDeleteNotebook: (notebook: NotebookMeta) => void;
+  onShareNotebook: (notebook: NotebookMeta) => void;
   onMoveDir: (dirId: number, parentId: number) => void;
   onMoveNotebook: (notebookId: number, dirId: number) => void;
   /** 每次目录树变化时递增，用于刷新垃圾箱计数。 */
@@ -353,6 +381,7 @@ export function NotebookSidebar(props: SidebarProps) {
   const {
     dirs,
     notebooks,
+    sharedNotebooks,
     activeId,
     activeDirId,
     expandedDirs,
@@ -375,6 +404,7 @@ export function NotebookSidebar(props: SidebarProps) {
     onRenameNotebook,
     onDuplicateNotebook,
     onDeleteNotebook,
+    onShareNotebook,
     onMoveDir,
     onMoveNotebook,
     refreshSignal,
@@ -387,6 +417,13 @@ export function NotebookSidebar(props: SidebarProps) {
   const [trashCount, setTrashCount] = React.useState(0);
   const [search, setSearch] = React.useState("");
   const [archivedOpen, setArchivedOpen] = React.useState(false);
+  const [sharedOpen, setSharedOpen] = React.useState(true);
+  const [requestTarget, setRequestTarget] = React.useState<{
+    notebook: SharedNotebook;
+    permission: RequestablePermission;
+  } | null>(null);
+  const [requestMessage, setRequestMessage] = React.useState("");
+  const [requestBusy, setRequestBusy] = React.useState(false);
 
   const query = search.trim().toLowerCase();
   const isSearching = query.length > 0;
@@ -456,6 +493,15 @@ export function NotebookSidebar(props: SidebarProps) {
     };
   }, [filteredDirs, filteredNotebooks]);
 
+  const filteredShared = React.useMemo(() => {
+    if (!isSearching) return sharedNotebooks;
+    return sharedNotebooks.filter(
+      (note) =>
+        note.name.toLowerCase().includes(query) ||
+        note.ownerName.toLowerCase().includes(query)
+    );
+  }, [sharedNotebooks, isSearching, query]);
+
   React.useEffect(() => {
     getTrash()
       .then((data) =>
@@ -466,6 +512,33 @@ export function NotebookSidebar(props: SidebarProps) {
 
   function handleTrashChanged() {
     onRefreshTree();
+  }
+
+  function openRequestDialog(
+    notebook: SharedNotebook,
+    permission: RequestablePermission
+  ) {
+    setRequestMessage("");
+    setRequestTarget({ notebook, permission });
+  }
+
+  async function submitRequest() {
+    if (!requestTarget || requestBusy) return;
+    setRequestBusy(true);
+    try {
+      await requestNotebookPermission(
+        requestTarget.notebook.id,
+        requestTarget.permission,
+        requestMessage
+      );
+      toast.success("申请已提交，等待所有者处理");
+      setRequestTarget(null);
+      setRequestMessage("");
+    } catch (error) {
+      toast.error(errMsg(error));
+    } finally {
+      setRequestBusy(false);
+    }
   }
 
   function beginCreate(kind: "dir" | "note", parentId: number) {
@@ -724,7 +797,7 @@ export function NotebookSidebar(props: SidebarProps) {
           return (
             <div
               key={notebook.id}
-              draggable={!isEditing}
+              draggable={!isEditing && isOwnNotebook(notebook)}
               onDragStart={(event) =>
                 event.dataTransfer.setData(
                   "text/plain",
@@ -741,7 +814,13 @@ export function NotebookSidebar(props: SidebarProps) {
                   : "text-slate-700 hover:bg-emerald-50"
               } ${dropTarget === key ? "ring-1 ring-emerald-400" : ""}`}
               style={{ paddingLeft: 22 + depth * 14 }}
-              title={isEditing ? undefined : `${notebook.name}（双击重命名）`}
+              title={
+                isEditing
+                  ? undefined
+                  : isOwnNotebook(notebook)
+                    ? `${notebook.name}（双击重命名）`
+                    : `${notebook.name} · ${notebook.ownerName} 共享 · ${PERMISSION_LABELS[notebook.permission!]}`
+              }
             >
               <FileCode2 className="h-4 w-4 shrink-0 text-emerald-600" />
               {isEditing ? (
@@ -755,15 +834,26 @@ export function NotebookSidebar(props: SidebarProps) {
                   onCancel={() => setEditing(null)}
                 />
               ) : (
-                <span
-                  className="min-w-0 flex-1 truncate"
-                  onDoubleClick={(event) => {
-                    event.stopPropagation();
-                    setCreating(null);
-                    setEditing({ kind: "note", id: notebook.id });
-                  }}
-                >
-                  {notebook.name}
+                <span className="flex min-w-0 flex-1 items-center gap-1">
+                  <span
+                    className="min-w-0 flex-1 truncate"
+                    onDoubleClick={(event) => {
+                      if (!notebookCan(notebook, "edit")) return;
+                      event.stopPropagation();
+                      setCreating(null);
+                      setEditing({ kind: "note", id: notebook.id });
+                    }}
+                  >
+                    {notebook.name}
+                  </span>
+                  {!isOwnNotebook(notebook) && (
+                    <span
+                      className="shrink-0 rounded bg-sky-50 px-1 text-[10px] text-sky-600"
+                      title={`由 ${notebook.ownerName} 共享`}
+                    >
+                      {PERMISSION_LABELS[notebook.permission!]}
+                    </span>
+                  )}
                 </span>
               )}
               <span className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
@@ -779,26 +869,41 @@ export function NotebookSidebar(props: SidebarProps) {
                     </button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="text-xs">
-                    <DropdownMenuItem
-                      onSelect={() => {
-                        setCreating(null);
-                        setEditing({ kind: "note", id: notebook.id });
-                      }}
-                    >
-                      <Pencil className="h-3.5 w-3.5" /> 重命名
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={() => onDuplicateNotebook(notebook)}
-                    >
-                      <Copy className="h-3.5 w-3.5" /> 复制笔记
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      className="text-rose-600 focus:text-rose-600"
-                      onSelect={() => onDeleteNotebook(notebook)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" /> 删除笔记
-                    </DropdownMenuItem>
+                    {notebookCan(notebook, "edit") && (
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          setCreating(null);
+                          setEditing({ kind: "note", id: notebook.id });
+                        }}
+                      >
+                        <Pencil className="h-3.5 w-3.5" /> 重命名
+                      </DropdownMenuItem>
+                    )}
+                    {notebookCan(notebook, "copy") && (
+                      <DropdownMenuItem
+                        onSelect={() => onDuplicateNotebook(notebook)}
+                      >
+                        <Copy className="h-3.5 w-3.5" /> 复制笔记
+                      </DropdownMenuItem>
+                    )}
+                    {isOwnNotebook(notebook) && (
+                      <DropdownMenuItem
+                        onSelect={() => onShareNotebook(notebook)}
+                      >
+                        <Share2 className="h-3.5 w-3.5" /> 访问权限
+                      </DropdownMenuItem>
+                    )}
+                    {notebookCan(notebook, "delete") && (
+                      <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          className="text-rose-600 focus:text-rose-600"
+                          onSelect={() => onDeleteNotebook(notebook)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> 删除笔记
+                        </DropdownMenuItem>
+                      </>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </span>
@@ -947,6 +1052,7 @@ export function NotebookSidebar(props: SidebarProps) {
         {archivedScopes.activeDirs.length === 0 &&
         archivedScopes.activeNotebooks.length === 0 &&
         archivedScopes.ids.size === 0 &&
+        filteredShared.length === 0 &&
         !creating ? (
           <div className="mt-10 px-3 text-center text-xs leading-5 text-slate-400">
             {isSearching ? (
@@ -999,6 +1105,94 @@ export function NotebookSidebar(props: SidebarProps) {
                   )}
               </div>
             )}
+            {filteredShared.length > 0 && (
+              <div className="mt-1 border-t border-slate-100 pt-1">
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-1 rounded-md px-1 py-1.5 text-[13px] text-slate-500 hover:bg-slate-50"
+                  onClick={() => setSharedOpen((value) => !value)}
+                >
+                  {sharedOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  )}
+                  <Users className="h-4 w-4 shrink-0 text-sky-500" />
+                  <span className="flex-1 text-left">共享给我</span>
+                  <span className="rounded-full bg-slate-100 px-1.5 text-[11px] text-slate-500">
+                    {filteredShared.length}
+                  </span>
+                </button>
+                {sharedOpen &&
+                  filteredShared.map((notebook) => (
+                    <div
+                      key={`shared-${notebook.id}`}
+                      onClick={() => onSelectNotebook(notebook.id)}
+                      className={`group flex cursor-pointer items-center gap-2 rounded-md py-1.5 pl-6 pr-1 text-[13px] ${
+                        activeId === notebook.id
+                          ? "border border-emerald-200 bg-emerald-50 font-medium text-emerald-700"
+                          : "text-slate-700 hover:bg-emerald-50"
+                      }`}
+                      title={`${notebook.name} · 来自 ${notebook.ownerName}`}
+                    >
+                      <FileCode2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                      <span className="min-w-0 flex-1 truncate">
+                        {notebook.name}
+                      </span>
+                      <span className="shrink-0 rounded bg-sky-50 px-1 text-[10px] text-sky-600">
+                        {PERMISSION_LABELS[notebook.permission]}
+                      </span>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <button
+                            type="button"
+                            title="更多操作"
+                            className="rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-white hover:text-emerald-600 focus-within:opacity-100 group-hover:opacity-100"
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5" />
+                          </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="text-xs">
+                          {!notebookCan(notebook, "edit") && (
+                            <DropdownMenuItem
+                              onSelect={() => openRequestDialog(notebook, "edit")}
+                            >
+                              <Pencil className="h-3.5 w-3.5" /> 申请编辑权限
+                            </DropdownMenuItem>
+                          )}
+                          {!notebookCan(notebook, "copy") && (
+                            <DropdownMenuItem
+                              onSelect={() => openRequestDialog(notebook, "copy")}
+                            >
+                              <Copy className="h-3.5 w-3.5" /> 申请复制权限
+                            </DropdownMenuItem>
+                          )}
+                          {(notebookCan(notebook, "copy") ||
+                            notebookCan(notebook, "delete")) && (
+                            <DropdownMenuSeparator />
+                          )}
+                          {notebookCan(notebook, "copy") && (
+                            <DropdownMenuItem
+                              onSelect={() => onDuplicateNotebook(notebook)}
+                            >
+                              <Copy className="h-3.5 w-3.5" /> 复制笔记
+                            </DropdownMenuItem>
+                          )}
+                          {notebookCan(notebook, "delete") && (
+                            <DropdownMenuItem
+                              className="text-rose-600 focus:text-rose-600"
+                              onSelect={() => onDeleteNotebook(notebook)}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" /> 删除笔记
+                            </DropdownMenuItem>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  ))}
+              </div>
+            )}
           </>
         )}
       </div>
@@ -1015,6 +1209,49 @@ export function NotebookSidebar(props: SidebarProps) {
           </span>
         )}
       </button>
+      <Dialog
+        open={requestTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !requestBusy) setRequestTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              申请{PERMISSION_LABELS[requestTarget?.permission ?? "edit"]}权限
+            </DialogTitle>
+            <DialogDescription>
+              向「{requestTarget?.notebook.ownerName ?? "所有者"}」申请笔记「
+              {requestTarget?.notebook.name ?? ""}」的
+              {PERMISSION_LABELS[requestTarget?.permission ?? "edit"]}权限，所有者通过后即可生效。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-600">申请说明（选填）</label>
+            <textarea
+              value={requestMessage}
+              maxLength={500}
+              rows={3}
+              onChange={(event) => setRequestMessage(event.target.value)}
+              placeholder="简单说明用途，帮助所有者判断"
+              className="w-full resize-none rounded-md border border-slate-200 px-2.5 py-2 text-xs outline-none placeholder:text-slate-400 focus:border-emerald-300"
+            />
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={requestBusy}
+              onClick={() => setRequestTarget(null)}
+            >
+              取消
+            </Button>
+            <Button size="sm" disabled={requestBusy} onClick={() => void submitRequest()}>
+              {requestBusy ? "提交中…" : "提交申请"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <TrashDialog
         open={trashOpen}
         onOpenChange={setTrashOpen}

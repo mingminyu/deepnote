@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Save,
   Settings,
+  Users,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -42,17 +43,39 @@ import {
   type NotebookDetail,
   type NotebookFontSize,
   type NotebookMeta,
+  type NotebookPermission,
   type NotebookVersion,
   type NotebookWidthMode,
+  type SharedNotebook,
   type TreePayload,
 } from "@/lib/notebooks";
 import { NotebookCell as CellView } from "@/components/notebook-cell";
+import { NotebookShareDialog } from "@/components/notebook-share-dialog";
 import { NotebookSidebar } from "@/components/notebook-sidebar";
 import { NotebookTabs, type OpenTab } from "@/components/notebook-tabs";
 import { useConfirm } from "@/components/confirm-dialog";
 import { DataSourceIcon } from "@/components/data-source-icon";
 
 const DEFAULT_TREE: TreePayload = { dirs: [], notebooks: [] };
+
+/** 服务端 ISO 时间戳（YYYY-MM-DDTHH:mm:ss）→「YYYY-MM-DD HH:mm」。 */
+function formatUpdatedAt(value: string): string {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(value);
+  return match ? `${match[1]} ${match[2]}` : value;
+}
+
+/** 分享笔记按档位判断；自己的笔记（无 permission）恒为最高档。 */
+function hasNotebookPermission(
+  notebook: NotebookDetail | null,
+  level: NotebookPermission
+): boolean {
+  if (!notebook) return false;
+  if (!notebook.permission) return true;
+  return (
+    notebooksApi.PERMISSION_RANK[notebook.permission] >=
+    notebooksApi.PERMISSION_RANK[level]
+  );
+}
 
 /** 鼠标与键盘无操作多久后触发自动保存（毫秒）。 */
 const AUTO_SAVE_IDLE_MS = 1_000;
@@ -61,6 +84,9 @@ export default function NotebookWorkspace() {
   const { data: session } = useSession();
   const user = session.user;
   const [tree, setTree] = React.useState<TreePayload>(DEFAULT_TREE);
+  const [sharedNotebooks, setSharedNotebooks] = React.useState<SharedNotebook[]>([]);
+  const [shareOpen, setShareOpen] = React.useState(false);
+  const [shareTarget, setShareTarget] = React.useState<NotebookDetail | null>(null);
   const [activeId, setActiveId] = React.useState<number | null>(null);
   const [openTabs, setOpenTabs] = React.useState<OpenTab[]>(() => {
     if (typeof window === "undefined") return [];
@@ -82,6 +108,7 @@ export default function NotebookWorkspace() {
   const [kernels, setKernels] = React.useState<KernelOption[]>([]);
   const [dataSources, setDataSources] = React.useState<DataSourceOption[]>([]);
   const [runningId, setRunningId] = React.useState<string | null>(null);
+  const [queuedIds, setQueuedIds] = React.useState<string[]>([]);
   const [versionsOpen, setVersionsOpen] = React.useState(false);
   const [versions, setVersions] = React.useState<NotebookVersion[]>([]);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
@@ -90,7 +117,13 @@ export default function NotebookWorkspace() {
     widthMode: NotebookWidthMode;
     defaultDataSourceId: number;
     fontSize: NotebookFontSize;
-  }>({ widthMode: "default", defaultDataSourceId: 0, fontSize: DEFAULT_NOTEBOOK_FONT_SIZE });
+    kernel: string;
+  }>({
+    widthMode: "default",
+    defaultDataSourceId: 0,
+    fontSize: DEFAULT_NOTEBOOK_FONT_SIZE,
+    kernel: "",
+  });
   const [expandedDirs, setExpandedDirs] = React.useState<Set<number>>(new Set());
   const [treeVersion, setTreeVersion] = React.useState(0);
   const [sidebarWidth, setSidebarWidth] = React.useState(() => {
@@ -107,6 +140,7 @@ export default function NotebookWorkspace() {
     setTitleEditing(false);
     const name = titleDraft.trim();
     if (!notebook || !name || name === notebook.name) return;
+    if (!hasNotebookPermission(notebook, "edit")) return;
     mutate((current) => ({ ...current, name }));
     void flushSave().then(() => refreshTree());
     toast.success("笔记已重命名");
@@ -114,6 +148,10 @@ export default function NotebookWorkspace() {
 
   function startTitleEdit() {
     if (!notebook) return;
+    if (!hasNotebookPermission(notebook, "edit")) {
+      toast.error("你没有编辑该笔记的权限");
+      return;
+    }
     if (notebookArchived(notebook.dirId)) {
       toast.error("项目已归档，解除归档后才能编辑");
       return;
@@ -125,6 +163,10 @@ export default function NotebookWorkspace() {
   const notebookRef = React.useRef<NotebookDetail | null>(notebook);
   const statusRef = React.useRef(saveStatus);
   const saveChainRef = React.useRef<Promise<unknown>>(Promise.resolve());
+  // 单元执行：同一时刻最多一个单元真正运行，其余按提交顺序排队。
+  const runQueueRef = React.useRef<string[]>([]);
+  const runningRef = React.useRef<string | null>(null);
+  const runAbortRef = React.useRef<AbortController | null>(null);
   notebookRef.current = notebook;
   statusRef.current = saveStatus;
 
@@ -135,11 +177,12 @@ export default function NotebookWorkspace() {
       widthMode?: NotebookWidthMode;
       defaultDataSourceId?: number;
       fontSize?: NotebookFontSize;
+      kernel?: string;
     }
   ) {
     const payload = {
       name: current.name,
-      kernel: current.kernel,
+      kernel: settings?.kernel ?? current.kernel,
       cells: current.cells,
       width_mode: settings?.widthMode ?? current.widthMode,
       default_data_source_id:
@@ -163,6 +206,7 @@ export default function NotebookWorkspace() {
       widthMode: notebook.widthMode,
       defaultDataSourceId: notebook.defaultDataSourceId,
       fontSize: notebook.fontSize,
+      kernel: notebook.kernel,
     });
     setSettingsOpen(true);
     try {
@@ -171,6 +215,7 @@ export default function NotebookWorkspace() {
         widthMode: fresh.widthMode,
         defaultDataSourceId: fresh.defaultDataSourceId,
         fontSize: fresh.fontSize,
+        kernel: fresh.kernel,
       });
     } catch {
       // 草稿已用本地数据初始化，读取失败时仍可编辑。
@@ -196,10 +241,14 @@ export default function NotebookWorkspace() {
   }
 
   const refreshTree = React.useCallback(async () => {
-    const data = await notebooksApi.getTree();
+    const [data, shared] = await Promise.all([
+      notebooksApi.getTree(),
+      notebooksApi.getSharedNotebooks(),
+    ]);
     setTree(data);
+    setSharedNotebooks(shared);
     setTreeVersion((version) => version + 1);
-    return data;
+    return Object.assign(data, { shared });
   }, []);
 
   // 打开的标签（含固定状态）持久化，刷新页面后恢复。
@@ -210,8 +259,9 @@ export default function NotebookWorkspace() {
   React.useEffect(() => {
     refreshTree()
       .then((data) => {
-        // 清理已被删除 / 移入垃圾箱的笔记标签。
-        const validIds = new Set(data.notebooks.map((item) => item.id));
+        // 清理已被删除 / 移入垃圾箱的笔记标签（含共享笔记）。
+        const validIds = new Set(data.shared.map((item) => item.id));
+        data.notebooks.forEach((item) => validIds.add(item.id));
         setOpenTabs((tabs) => tabs.filter((tab) => validIds.has(tab.id)));
         setActiveId((current) => {
           if (current !== null && validIds.has(current)) return current;
@@ -233,6 +283,12 @@ export default function NotebookWorkspace() {
   }, []);
 
   React.useEffect(() => {
+    // 切换笔记时丢弃尚未执行的排队单元，避免跨笔记执行。
+    runQueueRef.current = [];
+    setQueuedIds([]);
+    runAbortRef.current?.abort();
+    runningRef.current = null;
+    setRunningId(null);
     if (activeId === null) {
       setNotebook(null);
       setSettingsOpen(false);
@@ -277,6 +333,10 @@ export default function NotebookWorkspace() {
       if (Date.now() - lastActivityRef.current < AUTO_SAVE_IDLE_MS) return;
       const current = notebookRef.current;
       if (!current) return;
+      if (!hasNotebookPermission(current, "edit") || notebookArchived(current.dirId)) {
+        setSaveStatus("saved");
+        return;
+      }
       setSaveStatus("saving");
       try {
         const saved = await persistNotebook(current);
@@ -304,8 +364,12 @@ export default function NotebookWorkspace() {
   async function flushSave() {
     const current = notebookRef.current;
     if (!current || statusRef.current !== "dirty") return;
-    // 归档项目只读：不允许保存，避免后端 403。
-    if (notebookArchived(current.dirId)) return;
+    // 归档项目或权限不足时只读：不保存，避免后端 403。
+    if (
+      !hasNotebookPermission(current, "edit") ||
+      notebookArchived(current.dirId)
+    )
+      return;
     try {
       const saved = await persistNotebook(current);
       setNotebook(saved);
@@ -494,6 +558,15 @@ export default function NotebookWorkspace() {
     }
   }
 
+  async function openShareDialog(item: NotebookMeta) {
+    try {
+      setShareTarget(await notebooksApi.getNotebook(item.id));
+      setShareOpen(true);
+    } catch (error) {
+      toast.error(errMsg(error));
+    }
+  }
+
   async function deleteNotebookItem(item: NotebookMeta) {
     if (
       !(await confirm({
@@ -535,6 +608,23 @@ export default function NotebookWorkspace() {
       ...current,
       cells: current.cells.map((cell) => (cell.id === id ? { ...cell, ...patch } : cell)),
     }));
+  }
+
+  /** 评论由服务端写入，基于最新本地状态同步且不改变保存状态。 */
+  function patchCellSilent(
+    id: string,
+    updater: (cell: NotebookCell) => NotebookCell
+  ) {
+    setNotebook((previous) =>
+      previous
+        ? {
+            ...previous,
+            cells: previous.cells.map((cell) =>
+              cell.id === id ? updater(cell) : cell
+            ),
+          }
+        : previous
+    );
   }
 
   function insertCell(index: number) {
@@ -590,81 +680,163 @@ export default function NotebookWorkspace() {
     });
   }
 
-  function addComment(cellId: string, content: string) {
-    const cell = notebook?.cells.find((item) => item.id === cellId);
-    if (!cell) return;
-    const author = user?.name || user?.username || "我";
-    patchCell(cellId, {
-      comments: [
-        ...cell.comments,
-        {
-          id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-          author,
-          content,
-          createdAt: new Date().toISOString(),
-        },
-      ],
-    });
-  }
-
-  function updateComment(cellId: string, commentId: string, content: string) {
-    const cell = notebook?.cells.find((item) => item.id === cellId);
-    if (!cell) return;
-    patchCell(cellId, {
-      comments: cell.comments.map((comment) =>
-        comment.id === commentId ? { ...comment, content } : comment
-      ),
-    });
-  }
-
-  function deleteComment(cellId: string, commentId: string) {
-    const cell = notebook?.cells.find((item) => item.id === cellId);
-    if (!cell) return;
-    patchCell(cellId, {
-      comments: cell.comments.filter((comment) => comment.id !== commentId),
-    });
-  }
-
-  async function runCell(cellId: string) {
+  async function addComment(cellId: string, content: string) {
     if (!notebook) return;
-    const cell = notebook.cells.find((item) => item.id === cellId);
-    if (!cell) return;
+    try {
+      const comment = await notebooksApi.addNotebookComment(
+        notebook.id,
+        cellId,
+        content
+      );
+      patchCellSilent(cellId, (cell) => ({
+        ...cell,
+        comments: [...cell.comments, comment],
+      }));
+    } catch (error) {
+      toast.error(`评论失败：${errMsg(error)}`);
+    }
+  }
+
+  async function updateComment(
+    cellId: string,
+    commentId: string,
+    content: string
+  ) {
+    if (!notebook) return;
+    try {
+      const saved = await notebooksApi.updateNotebookComment(
+        notebook.id,
+        cellId,
+        commentId,
+        content
+      );
+      patchCellSilent(cellId, (cell) => ({
+        ...cell,
+        comments: cell.comments.map((comment) =>
+          comment.id === commentId ? saved : comment
+        ),
+      }));
+    } catch (error) {
+      toast.error(`修改评论失败：${errMsg(error)}`);
+    }
+  }
+
+  async function deleteComment(cellId: string, commentId: string) {
+    if (!notebook) return;
+    try {
+      await notebooksApi.deleteNotebookComment(notebook.id, cellId, commentId);
+      patchCellSilent(cellId, (cell) => ({
+        ...cell,
+        comments: cell.comments.filter((comment) => comment.id !== commentId),
+      }));
+    } catch (error) {
+      toast.error(`删除评论失败：${errMsg(error)}`);
+    }
+  }
+
+  /** 真正执行一个单元；调用方保证同一时刻只有一个执行在进行。 */
+  async function executeCell(cellId: string) {
+    const current = notebookRef.current;
+    const cell = current?.cells.find((item) => item.id === cellId);
+    if (!current || !cell) return;
     if (!cell.source.trim()) {
       toast.error("单元内容为空，请先输入代码");
       return;
     }
-    if (cell.language === "sql") {
-      const dataSourceId = cell.dataSourceId || notebook.defaultDataSourceId;
-      if (!dataSourceId) {
-        toast.error("请先在笔记设置中选择默认数据源，或为该单元选择数据源");
-        return;
-      }
-      setRunningId(cellId);
-      try {
-        const result = await notebooksApi.runSql(dataSourceId, cell.source, true);
+
+    const controller = new AbortController();
+    runAbortRef.current = controller;
+
+    try {
+      if (cell.language === "sql") {
+        const dataSourceId = cell.dataSourceId || current.defaultDataSourceId;
+        if (!dataSourceId) {
+          toast.error("请先在笔记设置中选择默认数据源，或为该单元选择数据源");
+          return;
+        }
+        const result = await notebooksApi.runSql(
+          dataSourceId,
+          cell.source,
+          true,
+          controller.signal
+        );
+        if (controller.signal.aborted) return;
         patchCell(cellId, { sqlResult: result });
         if (!result.ok) toast.error(`SQL 执行失败：${result.error?.message ?? "未知错误"}`);
-      } catch (error) {
-        toast.error(errMsg(error));
-      } finally {
-        setRunningId(null);
+        return;
       }
-      return;
-    }
-    setRunningId(cellId);
-    try {
-      const result = await notebooksApi.runPython(notebook.id, cell.source);
+
+      const result = await notebooksApi.runPython(
+        current.id,
+        cell.source,
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
+      const stopped = result.outputs.some(
+        (output) => output.output_type === "error" && output.ename === "KeyboardInterrupt"
+      );
       patchCell(cellId, {
         outputs: result.outputs,
         executionCount: result.execution_count,
         startedAt: result.started_at,
         durationMs: result.duration_ms,
       });
+      if (stopped) toast.info("已停止运行");
     } catch (error) {
-      toast.error(errMsg(error));
+      if (!controller.signal.aborted) toast.error(errMsg(error));
     } finally {
-      setRunningId(null);
+      if (runAbortRef.current === controller) runAbortRef.current = null;
     }
+  }
+
+  /** 取出队首执行，结束后自动推进下一个；保证单元严格串行。 */
+  function pumpQueue() {
+    if (runningRef.current) return;
+    const next = runQueueRef.current.shift();
+    if (!next) {
+      setQueuedIds([]);
+      return;
+    }
+    runningRef.current = next;
+    setQueuedIds([...runQueueRef.current]);
+    setRunningId(next);
+    void executeCell(next).finally(() => {
+      runningRef.current = null;
+      setRunningId(null);
+      pumpQueue();
+    });
+  }
+
+  function runCell(cellId: string) {
+    if (!notebook) return;
+    if (runningRef.current === cellId || runQueueRef.current.includes(cellId)) return;
+    runQueueRef.current.push(cellId);
+    setQueuedIds([...runQueueRef.current]);
+    pumpQueue();
+  }
+
+  async function stopCell(cellId: string) {
+    // 排队中的单元直接移出队列，无需后端中断。
+    if (runQueueRef.current.includes(cellId)) {
+      runQueueRef.current = runQueueRef.current.filter((id) => id !== cellId);
+      setQueuedIds([...runQueueRef.current]);
+      return;
+    }
+    if (runningRef.current !== cellId) return;
+    runAbortRef.current?.abort();
+    const current = notebookRef.current;
+    const cell = current?.cells.find((item) => item.id === cellId);
+    if (current && cell?.language !== "sql") {
+      try {
+        await notebooksApi.interruptPython(current.id);
+      } catch (error) {
+        toast.error(`停止失败：${errMsg(error)}`);
+      }
+    }
+  }
+
+  function openAiAssistant() {
+    toast.info("AI 助手即将上线");
   }
 
   // ------------------------------------------------------------- versions ----
@@ -792,16 +964,12 @@ export default function NotebookWorkspace() {
     }
   }
 
-  const statusLabel =
-    saveStatus === "saving" ? "保存中…" : saveStatus === "dirty" ? "编辑中…" : "已保存";
-  const statusClass =
-    saveStatus === "dirty"
-      ? "border-amber-200 bg-amber-50 text-amber-700"
-      : saveStatus === "saving"
-        ? "border-slate-200 bg-slate-50 text-slate-500"
-        : "border-emerald-200 bg-emerald-50 text-emerald-700";
 
   const notebookLocked = notebook ? notebookArchived(notebook.dirId) : false;
+  const canEditNotebook = notebook ? hasNotebookPermission(notebook, "edit") : false;
+  /** 归档或权限不足时整篇只读，但所有可见者仍可评论与运行。 */
+  const notebookReadOnly = notebookLocked || !canEditNotebook;
+  const readOnlyReason = !canEditNotebook ? "没有编辑权限" : "项目已归档";
   /** 锁定当前笔记的归档项目（自身或最近的归档祖先），用于解除归档。 */
   const lockedByDir = notebook
     ? (dirPath(notebook.dirId)
@@ -809,6 +977,19 @@ export default function NotebookWorkspace() {
         .reverse()
         .find((dir) => dir.archived) ?? null)
     : null;
+  // 设置里的解释器下拉沿用探测结果；旧笔记若存了当前机器探测不到的路径，补一项避免显示空白。
+  const interpreterOptions = kernels.filter((kernel) => kernel.id);
+  if (
+    settingsDraft.kernel &&
+    !interpreterOptions.some((item) => item.id === settingsDraft.kernel)
+  ) {
+    interpreterOptions.unshift({
+      id: settingsDraft.kernel,
+      name: settingsDraft.kernel,
+      path: settingsDraft.kernel,
+      isDefault: "false",
+    });
+  }
   const widthClass =
     notebook?.widthMode === "wide"
       ? "max-w-6xl"
@@ -823,7 +1004,9 @@ export default function NotebookWorkspace() {
   const tabViews = openTabs
     .map((tab) => ({
       ...tab,
-      name: tree.notebooks.find((item) => item.id === tab.id)?.name ?? "未知笔记",
+      name:
+        [...tree.notebooks, ...sharedNotebooks].find((item) => item.id === tab.id)
+          ?.name ?? "未知笔记",
     }))
     .filter((tab) => tab.name !== "未知笔记");
   const dirtyIds =
@@ -832,9 +1015,16 @@ export default function NotebookWorkspace() {
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden bg-white">
       {confirmDialog}
+      <NotebookShareDialog
+        open={shareOpen}
+        onOpenChange={setShareOpen}
+        notebook={shareTarget}
+        onSaved={() => void refreshTree()}
+      />
       <NotebookSidebar
         dirs={tree.dirs}
         notebooks={tree.notebooks}
+        sharedNotebooks={sharedNotebooks}
         activeId={activeId}
         activeDirId={activeDirId}
         expandedDirs={expandedDirs}
@@ -856,6 +1046,7 @@ export default function NotebookWorkspace() {
         onRenameNotebook={renameNotebook}
         onDuplicateNotebook={(notebook) => void duplicateNotebookItem(notebook)}
         onDeleteNotebook={deleteNotebookItem}
+        onShareNotebook={(notebook) => void openShareDialog(notebook)}
         onMoveDir={moveDir}
         onMoveNotebook={moveNotebookItem}
         refreshSignal={treeVersion}
@@ -940,9 +1131,15 @@ export default function NotebookWorkspace() {
                   {notebook.name}
                 </h1>
               )}
-              <Badge variant="outline" className={`text-[11px] ${statusClass}`}>
-                {statusLabel}
-              </Badge>
+              {notebook.permission === "read" && (
+                <Badge
+                  variant="outline"
+                  className="border-slate-200 bg-slate-100 text-[11px] text-slate-500"
+                  title="他人共享的笔记，你只有阅读权限"
+                >
+                  仅阅读
+                </Badge>
+              )}
               {notebookLocked && (
                 <Badge
                   variant="outline"
@@ -952,35 +1149,33 @@ export default function NotebookWorkspace() {
                   已归档
                 </Badge>
               )}
-              <Select
-                value={notebook.kernel || "__default__"}
-                onValueChange={(value) =>
-                  mutate((current) => ({
-                    ...current,
-                    kernel: value === "__default__" ? "" : value,
-                  }))
-                }
+              <span
+                className="shrink-0 whitespace-nowrap text-[11px] text-slate-400"
+                title={`最后更新于 ${notebook.updatedAt}`}
               >
-                <SelectTrigger className="h-7 w-[180px] border-slate-200 text-xs" title="选择 Python 内核">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__default__">默认（自动探测）</SelectItem>
-                  {kernels
-                    .filter((kernel) => kernel.id)
-                    .map((kernel) => (
-                      <SelectItem key={kernel.id} value={kernel.id} title={kernel.path}>
-                        {kernel.name}
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
+                更新时间: {formatUpdatedAt(notebook.updatedAt)}
+              </span>
               <div className="ml-auto flex items-center gap-0.5">
+                {notebook.isOwner !== false && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 text-slate-500"
+                    title="访问权限：授权其他用户"
+                    onClick={() => {
+                      setShareTarget(notebook);
+                      setShareOpen(true);
+                    }}
+                  >
+                    <Users className="h-4 w-4" />
+                  </Button>
+                )}
                 <Button
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7 text-slate-500"
-                  title="笔记设置"
+                  title={canEditNotebook ? "笔记设置" : readOnlyReason}
+                  disabled={!canEditNotebook}
                   onClick={() => void openSettings()}
                 >
                   <Settings className="h-4 w-4" />
@@ -1023,8 +1218,8 @@ export default function NotebookWorkspace() {
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7 text-emerald-600"
-                  title={notebookLocked ? "项目已归档，不可保存版本" : "保存版本"}
-                  disabled={notebookLocked}
+                  title={notebookReadOnly ? `${readOnlyReason}，不可保存版本` : "保存版本"}
+                  disabled={notebookReadOnly}
                   onClick={saveVersion}
                 >
                   <Save className="h-4 w-4" />
@@ -1041,16 +1236,20 @@ export default function NotebookWorkspace() {
                     index={index}
                     total={notebook.cells.length}
                     running={runningId === cell.id}
+                    queued={queuedIds.includes(cell.id)}
                     dataSources={dataSources}
                     fontSize={notebook.fontSize}
                     currentUser={user?.name || user?.username || "我"}
-                    locked={notebookLocked}
+                    locked={notebookReadOnly}
+                    readOnlyReason={readOnlyReason}
                     onChange={(patch) => patchCell(cell.id, patch)}
                     onInsert={insertCell}
                     onDelete={removeCell}
                     onDuplicate={duplicateCell}
                     onReorder={reorderCell}
                     onRun={() => runCell(cell.id)}
+                    onStop={() => void stopCell(cell.id)}
+                    onAi={openAiAssistant}
                     onAddComment={(content) => addComment(cell.id, content)}
                     onUpdateComment={(commentId, content) =>
                       updateComment(cell.id, commentId, content)
@@ -1075,10 +1274,36 @@ export default function NotebookWorkspace() {
           <DialogHeader>
             <DialogTitle>笔记设置</DialogTitle>
             <DialogDescription>
-              设置笔记宽度、代码与输出的字体大小、默认数据源；SQL 单元可单独选择数据源，否则使用这里的默认值。
+              设置 Python 解释器、笔记宽度、代码与输出的字体大小、默认数据源；SQL 单元可单独选择数据源，否则使用这里的默认值。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-1">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-600">Python 解释器</label>
+              <Select
+                value={settingsDraft.kernel || "__default__"}
+                disabled={notebookLocked || settingsBusy}
+                onValueChange={(value) =>
+                  setSettingsDraft((draft) => ({
+                    ...draft,
+                    kernel: value === "__default__" ? "" : value,
+                  }))
+                }
+              >
+                <SelectTrigger className="h-8 w-full text-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="max-h-64 overflow-y-auto">
+                  <SelectItem value="__default__">默认（自动探测）</SelectItem>
+                  {interpreterOptions.map((kernel) => (
+                    <SelectItem key={kernel.id} value={kernel.id} title={kernel.path}>
+                      {kernel.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-[11px] text-slate-400">切换后下次运行启用新会话，变量不会跨解释器保留。</p>
+            </div>
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-slate-600">笔记宽度</label>
               <Select
@@ -1171,7 +1396,7 @@ export default function NotebookWorkspace() {
             </Button>
             <Button
               size="sm"
-              disabled={notebookLocked || settingsBusy}
+              disabled={!canEditNotebook || settingsBusy}
               onClick={() => void saveSettings()}
             >
               {settingsBusy ? "保存中…" : "保存"}
@@ -1208,8 +1433,8 @@ export default function NotebookWorkspace() {
                       variant="outline"
                       size="sm"
                       className="h-6 px-2 text-xs"
-                      disabled={notebookLocked}
-                      title={notebookLocked ? "项目已归档，不可恢复版本" : undefined}
+                      disabled={!canEditNotebook}
+                      title={!canEditNotebook ? readOnlyReason : undefined}
                       onClick={() => restoreVersion(version.version)}
                     >
                       恢复
@@ -1218,6 +1443,7 @@ export default function NotebookWorkspace() {
                       variant="ghost"
                       size="sm"
                       className="h-6 px-2 text-xs text-rose-600"
+                      disabled={!canEditNotebook}
                       onClick={() => removeVersion(version.version)}
                     >
                       删除

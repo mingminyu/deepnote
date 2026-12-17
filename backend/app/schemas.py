@@ -113,6 +113,34 @@ class AnalysisVersionCreate(BaseModel):
     label: str = ""
 
 
+# Notebook sharing: four cumulative levels (read < edit < copy < delete).
+class NotebookShareItem(BaseModel):
+    user_id: int
+    permission: Literal["read", "edit", "copy", "delete"]
+
+
+class NotebookSharesUpdate(BaseModel):
+    shares: list[NotebookShareItem] = Field(default_factory=list)
+
+
+class PermissionRequestCreate(BaseModel):
+    """A shared user asks the owner for a higher notebook permission level."""
+
+    permission: Literal["edit", "copy"]
+    message: str = Field(default="", max_length=500)
+
+
+class NotebookCommentWrite(BaseModel):
+    cell_id: str = Field(min_length=1, max_length=128)
+    content: str = Field(min_length=1, max_length=2000)
+    comment_id: Optional[str] = None  # set to edit an existing comment
+
+
+class NotebookCommentDelete(BaseModel):
+    cell_id: str = Field(min_length=1, max_length=128)
+    comment_id: str = Field(min_length=1, max_length=128)
+
+
 class PythonExecRequest(BaseModel):
     notebook_id: int
     kernel: str = ""

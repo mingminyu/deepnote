@@ -147,9 +147,43 @@ CREATE TABLE IF NOT EXISTS analysis_versions (
     UNIQUE (notebook_id, version)
 );
 
+-- Per-notebook sharing. The owner always has the highest level; every other
+-- user needs an explicit grant. Levels are cumulative: read < edit < copy < delete.
+CREATE TABLE IF NOT EXISTS analysis_notebook_shares (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    notebook_id  INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL,
+    permission   TEXT NOT NULL CHECK (permission IN ('read', 'edit', 'copy', 'delete')),
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    UNIQUE (notebook_id, user_id)
+);
+
+-- Permission requests: a shared user asks the owner to raise their level.
+-- At most one pending request per (notebook, user, requested level); resolved
+-- rows are kept as history and do not block a fresh request later.
+CREATE TABLE IF NOT EXISTS analysis_notebook_permission_requests (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    notebook_id  INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL,
+    permission   TEXT NOT NULL CHECK (permission IN ('edit', 'copy')),
+    message      TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    created_at   TEXT NOT NULL,
+    resolved_at  TEXT,
+    resolved_by  INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_analysis_dirs_owner ON analysis_dirs(owner_id);
 CREATE INDEX IF NOT EXISTS idx_analysis_notebooks_owner ON analysis_notebooks(owner_id);
 CREATE INDEX IF NOT EXISTS idx_analysis_versions_notebook ON analysis_versions(notebook_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_shares_user ON analysis_notebook_shares(user_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_shares_notebook ON analysis_notebook_shares(notebook_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_requests_notebook ON analysis_notebook_permission_requests(notebook_id, status);
+CREATE INDEX IF NOT EXISTS idx_analysis_requests_user ON analysis_notebook_permission_requests(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_analysis_requests_pending
+    ON analysis_notebook_permission_requests(notebook_id, user_id, permission)
+    WHERE status = 'pending';
 """
 
 # Sibling-name uniqueness applies to *live* rows only so items sitting in the

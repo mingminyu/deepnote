@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -32,7 +33,6 @@ _SESSION_LOCK = threading.Lock()
 _EXEC_LOCKS: dict[int, threading.Lock] = {}
 _EXEC_LOCK_GUARD = threading.Lock()
 
-_EXEC_TIMEOUT = 90  # wall-clock guard for a single cell
 _SQL_MAX_ROWS = 1000
 
 
@@ -268,17 +268,8 @@ def _execute_python_impl(notebook_id: int, kernel: str, code: str) -> dict[str, 
                 result_queue.put(("error", str(exc)))
 
         threading.Thread(target=reader, daemon=True).start()
-        try:
-            kind, value = result_queue.get(timeout=_EXEC_TIMEOUT)
-        except queue.Empty:
-            _stop_session(notebook_id)
-            return {
-                "ok": False,
-                "execution_count": 0,
-                "outputs": _error_outputs(
-                    "TimeoutError", f"内核执行超过 {_EXEC_TIMEOUT} 秒，会话已重启"
-                ),
-            }
+        # 单元格执行不设超时：长时间运行的任务由用户点「停止」主动中断。
+        kind, value = result_queue.get()
         if kind == "error" or not value:
             _stop_session(notebook_id)
             return {
@@ -307,6 +298,24 @@ def execute_python(notebook_id: int, kernel: str, code: str) -> dict[str, Any]:
     result["finished_at"] = _timestamp()
     result["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
     return result
+
+
+def interrupt_python(notebook_id: int) -> bool:
+    """Interrupt the cell currently running in a notebook's kernel.
+
+    Sends SIGINT to the persistent runner, which converts it into a
+    ``KeyboardInterrupt`` cell error while keeping variables intact. Returns
+    ``False`` when there is no live kernel to interrupt.
+    """
+    with _SESSION_LOCK:
+        entry = _SESSIONS.get(notebook_id)
+    if not entry or entry["proc"].poll() is not None:
+        return False
+    try:
+        entry["proc"].send_signal(signal.SIGINT)
+        return True
+    except (OSError, ValueError, ProcessLookupError):
+        return False
 
 
 def stop_session(notebook_id: int) -> None:
