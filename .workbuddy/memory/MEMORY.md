@@ -49,3 +49,10 @@
 - 笔记设置是 Dialog + 本地草稿，点保存才一次性写盘；打开时从服务端重新读取回填。设置里不放重命名/刷新内核；SQL 单元首项文案为「默认数据源」。
 - 新建项目仅根目录（前端固定 parentId=0 + lucide Box 图标，后端 create 强制 parent_id=0）；项目置顶为 `analysis_dirs.pinned`（POST /dirs/{id}/pin|unpin），同级排序置顶优先，置顶行浅橙色。
 - 构建前先 `mv .next /tmp/...`、`mv out /tmp/...` 再 `npm run build`：sandbox safe-delete 会拦截 Next 清理 .next（EISDIR）与删除 out（bulk confirm），直接构建可能失败。
+
+## 数据字典模块约定
+
+- 菜单键 `menu:workspace.dictionary`（工作台二级，路径 `/workspace/dictionary/`），操作键 `action:dataDictionary:view|create|edit|delete`；普通用户默认全部具备，管理员短路全部。
+- 库表信息工作区内共享，存 `data_dictionary_tables` / `data_dictionary_fields`，分别按 `(database_name, table_name)`、`(table_id, field_name)` 唯一，字段按 `sort_order` 展示；保存整份替换字段，删表级联。
+- 路由在 `backend/app/dictionary_api.py`，由 `api.py` 末尾 include，APIRouter 不带 `/api` prefix；请求体用 snake_case（`database_name` / `table_name` / `field_name` ...），响应对象用 camelCase。
+- 前端 `web/lib/data-dictionary.ts` 封装 API；`data-dictionary-manager.tsx` 负责列表/搜索/详情/删除，`data-dictionary-table-dialog.tsx` 用同一 Dialog 做新增与编辑。点击表名弹字段详情 Dialog。

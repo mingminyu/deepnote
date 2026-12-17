@@ -153,3 +153,19 @@ class SqlExecRequest(BaseModel):
     explain: bool = True
     max_retries: int = 3
     unlimited_rows: bool = False
+
+
+class DictionaryFieldInput(BaseModel):
+    field_name: str = Field(min_length=1, max_length=128)
+    field_type: str = Field(default="", max_length=128)
+    is_primary_key: bool = False
+    is_nullable: bool = True
+    default_value: str = Field(default="", max_length=255)
+    description: str = Field(default="", max_length=500)
+
+
+class DictionaryTableInput(BaseModel):
+    database_name: str = Field(min_length=1, max_length=128)
+    table_name: str = Field(min_length=1, max_length=128)
+    description: str = Field(default="", max_length=1000)
+    fields: list[DictionaryFieldInput] = Field(default_factory=list)

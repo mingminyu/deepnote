@@ -993,5 +993,7 @@ def set_data_source_shares(
 # Analysis workspace routes are defined in their own module; importing here
 # keeps the shared auth / data-source helpers available without duplication.
 from .notebook_api import router as analysis_router  # noqa: E402
+from .dictionary_api import router as dictionary_router  # noqa: E402
 
 router.include_router(analysis_router)
+router.include_router(dictionary_router)

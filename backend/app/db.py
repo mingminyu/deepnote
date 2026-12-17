@@ -94,6 +94,33 @@ CREATE TABLE IF NOT EXISTS data_source_shares (
     UNIQUE (data_source_id, user_id)
 );
 
+-- Manually maintained data dictionary: one row per table, with an ordered
+-- list of fields saved as child rows. Entries are shared across all users who
+-- can see the menu; editing is controlled by action:dataDictionary:* keys.
+CREATE TABLE IF NOT EXISTS data_dictionary_tables (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    database_name TEXT NOT NULL,
+    table_name    TEXT NOT NULL,
+    description   TEXT NOT NULL DEFAULT '',
+    owner_id      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    UNIQUE (database_name, table_name)
+);
+
+CREATE TABLE IF NOT EXISTS data_dictionary_fields (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_id      INTEGER NOT NULL REFERENCES data_dictionary_tables(id) ON DELETE CASCADE,
+    field_name    TEXT NOT NULL,
+    field_type    TEXT NOT NULL DEFAULT '',
+    is_primary_key INTEGER NOT NULL DEFAULT 0,
+    is_nullable   INTEGER NOT NULL DEFAULT 1,
+    default_value TEXT NOT NULL DEFAULT '',
+    description   TEXT NOT NULL DEFAULT '',
+    sort_order    INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (table_id, field_name)
+);
+
 CREATE INDEX IF NOT EXISTS idx_users_created_at ON users(created_at);
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 CREATE INDEX IF NOT EXISTS idx_data_sources_updated_at ON data_sources(updated_at);
@@ -101,6 +128,8 @@ CREATE INDEX IF NOT EXISTS idx_data_sources_updated_at ON data_sources(updated_a
 -- lack owner_id can be upgraded first.
 CREATE INDEX IF NOT EXISTS idx_data_source_shares_user ON data_source_shares(user_id);
 CREATE INDEX IF NOT EXISTS idx_data_source_shares_source ON data_source_shares(data_source_id);
+CREATE INDEX IF NOT EXISTS idx_data_dictionary_tables_updated ON data_dictionary_tables(updated_at);
+CREATE INDEX IF NOT EXISTS idx_data_dictionary_fields_table ON data_dictionary_fields(table_id, sort_order);
 
 -- Analysis workspace (Notebook-style). Directories are owned per user and may
 -- be nested via parent_id (0 = root). A notebook keeps its cells (including

@@ -8,7 +8,8 @@
         { "key": "workspace.overview", "title": "概览", "path": "/" },
         { "key": "workspace.notebooks", "title": "笔记本", "path": "/workspace/notebooks/" },
         { "key": "workspace.datasets", "title": "数据集", "path": "/workspace/datasets/" },
-        { "key": "workspace.analysis", "title": "数据分析", "path": "/workspace/analysis/" }
+        { "key": "workspace.analysis", "title": "数据分析", "path": "/workspace/analysis/" },
+        { "key": "workspace.dictionary", "title": "数据字典", "path": "/workspace/dictionary/" }
       ]
     },
     {
@@ -55,6 +56,16 @@
       ]
     },
     {
+      "key": "dataDictionary",
+      "title": "数据字典",
+      "actions": [
+        { "key": "view", "title": "查看库表" },
+        { "key": "create", "title": "新增库表" },
+        { "key": "edit", "title": "编辑库表" },
+        { "key": "delete", "title": "删除库表" }
+      ]
+    },
+    {
       "key": "roles",
       "title": "角色权限",
       "actions": [
@@ -80,7 +91,12 @@
       "action:dataSources:delete",
       "action:dataSources:view-password",
       "action:dataSources:share",
-      "menu:workspace.analysis"
+      "menu:workspace.analysis",
+      "menu:workspace.dictionary",
+      "action:dataDictionary:view",
+      "action:dataDictionary:create",
+      "action:dataDictionary:edit",
+      "action:dataDictionary:delete"
     ]
   }
 }
