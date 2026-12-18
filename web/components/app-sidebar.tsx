@@ -11,7 +11,6 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
-  SidebarGroupLabel,
   SidebarHeader,
 } from "@/components/ui/sidebar";
 import { catalog } from "@/lib/catalog";
@@ -45,7 +44,6 @@ export function AppSidebar() {
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
-          <SidebarGroupLabel>工作区</SidebarGroupLabel>
           <SidebarGroupContent>
             <NavMain items={items} />
           </SidebarGroupContent>

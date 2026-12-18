@@ -307,14 +307,12 @@ export function DataSourcesManager() {
                       </Badge>
                     </TableCell>
                     <TableCell>
-                      {row.isOwner ? (
-                        <Badge variant="default" className="font-normal">我创建的</Badge>
-                      ) : (
-                        <div className="text-xs">
-                          <div className="text-foreground">{row.ownerName}</div>
-                          <div className="text-muted-foreground">共享给我</div>
-                        </div>
-                      )}
+                      <span
+                        className="text-xs text-foreground"
+                        title={`创建人：${row.ownerName}${row.isOwner ? "" : "（共享给我）"}`}
+                      >
+                        {row.ownerUsername || row.ownerName || "—"}
+                      </span>
                     </TableCell>
                     <TableCell>
                       {row.canManage && canEdit ? (

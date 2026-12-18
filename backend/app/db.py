@@ -105,12 +105,45 @@ CREATE TABLE IF NOT EXISTS data_dictionary_tables (
     table_owner    TEXT NOT NULL DEFAULT '',
     description    TEXT NOT NULL DEFAULT '',
     is_partition   INTEGER NOT NULL DEFAULT 0,
+    partition_count INTEGER NOT NULL DEFAULT 0,
     latest_partition TEXT NOT NULL DEFAULT '',
     earliest_partition TEXT NOT NULL DEFAULT '',
+    default_data_source_id INTEGER NOT NULL DEFAULT 0,
+    is_deprecated  INTEGER NOT NULL DEFAULT 0,
     owner_id       INTEGER NOT NULL DEFAULT 0,
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     UNIQUE (database_name, table_name)
+);
+
+-- Per-user favorites of dictionary tables (personal, not shared).
+CREATE TABLE IF NOT EXISTS data_dictionary_favorites (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_id    INTEGER NOT NULL REFERENCES data_dictionary_tables(id) ON DELETE CASCADE,
+    user_id     INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE (table_id, user_id)
+);
+
+-- Table-level comments, grouped into four fixed topics.
+CREATE TABLE IF NOT EXISTS data_dictionary_comments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_id    INTEGER NOT NULL REFERENCES data_dictionary_tables(id) ON DELETE CASCADE,
+    user_id     INTEGER NOT NULL,
+    category    TEXT NOT NULL DEFAULT '其他',
+    content     TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+-- Per-partition row counts for a dictionary table, captured via SHOW PARTITIONS.
+CREATE TABLE IF NOT EXISTS data_dictionary_partitions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_id       INTEGER NOT NULL REFERENCES data_dictionary_tables(id) ON DELETE CASCADE,
+    partition_name TEXT NOT NULL,
+    row_count      INTEGER,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (table_id, partition_name)
 );
 
 CREATE TABLE IF NOT EXISTS data_dictionary_categories (
@@ -129,6 +162,8 @@ CREATE TABLE IF NOT EXISTS data_dictionary_fields (
     is_nullable   INTEGER NOT NULL DEFAULT 1,
     default_value TEXT NOT NULL DEFAULT '',
     description   TEXT NOT NULL DEFAULT '',
+    is_related    INTEGER NOT NULL DEFAULT 0,
+    remark        TEXT NOT NULL DEFAULT '',
     sort_order    INTEGER NOT NULL DEFAULT 0,
     UNIQUE (table_id, field_name)
 );
@@ -142,6 +177,9 @@ CREATE INDEX IF NOT EXISTS idx_data_source_shares_user ON data_source_shares(use
 CREATE INDEX IF NOT EXISTS idx_data_source_shares_source ON data_source_shares(data_source_id);
 CREATE INDEX IF NOT EXISTS idx_data_dictionary_tables_updated ON data_dictionary_tables(updated_at);
 CREATE INDEX IF NOT EXISTS idx_data_dictionary_fields_table ON data_dictionary_fields(table_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_data_dictionary_partitions_table ON data_dictionary_partitions(table_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_data_dictionary_comments_table ON data_dictionary_comments(table_id, created_at);
+-- favorites index is created after migrations so old databases can be upgraded first.
 
 -- Analysis workspace (Notebook-style). Directories are owned per user and may
 -- be nested via parent_id (0 = root). A notebook keeps its cells (including
@@ -373,11 +411,33 @@ def init_db() -> None:
             ("category", "TEXT NOT NULL DEFAULT ''"),
             ("table_owner", "TEXT NOT NULL DEFAULT ''"),
             ("is_partition", "INTEGER NOT NULL DEFAULT 0"),
+            ("partition_count", "INTEGER NOT NULL DEFAULT 0"),
             ("latest_partition", "TEXT NOT NULL DEFAULT ''"),
             ("earliest_partition", "TEXT NOT NULL DEFAULT ''"),
+            ("default_data_source_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_deprecated", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col[0] not in dd_columns:
                 conn.execute(f"ALTER TABLE data_dictionary_tables ADD COLUMN {col[0]} {col[1]}")
+
+        # Additive migrations for data_dictionary_fields created before the
+        # is_related / remark columns existed.
+        field_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(data_dictionary_fields)").fetchall()
+        }
+        for col in (
+            ("is_related", "INTEGER NOT NULL DEFAULT 0"),
+            ("remark", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col[0] not in field_columns:
+                conn.execute(f"ALTER TABLE data_dictionary_fields ADD COLUMN {col[0]} {col[1]}")
+
+        # favorites index depends on columns introduced by the schema/migrations.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_data_dictionary_favorites_table "
+            "ON data_dictionary_favorites(table_id, user_id)"
+        )
 
         for code, name, description in (
             ("admin", "管理员", "拥有全部菜单与操作权限"),

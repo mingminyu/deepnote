@@ -18,6 +18,14 @@
       ]
     },
     {
+      "key": "aiModels",
+      "title": "AI模型",
+      "icon": "BrainCircuit",
+      "children": [
+        { "key": "aiModels.models", "title": "模型管理", "path": "/ai-models/models/" }
+      ]
+    },
+    {
       "key": "system",
       "title": "系统管理",
       "icon": "UserCog",
@@ -90,7 +98,9 @@
       "action:dataDictionary:view",
       "action:dataDictionary:create",
       "action:dataDictionary:edit",
-      "action:dataDictionary:delete"
+      "action:dataDictionary:delete",
+      "menu:aiModels",
+      "menu:aiModels.models"
     ]
   }
 }

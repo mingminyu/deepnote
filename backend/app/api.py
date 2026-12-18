@@ -349,6 +349,12 @@ def delete_user(
                 (final_name, user["id"], item["id"]),
             )
         conn.execute("DELETE FROM data_source_shares WHERE user_id = ?", (user_id,))
+        conn.execute(
+            "DELETE FROM data_dictionary_favorites WHERE user_id = ?", (user_id,)
+        )
+        conn.execute(
+            "DELETE FROM data_dictionary_comments WHERE user_id = ?", (user_id,)
+        )
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
 

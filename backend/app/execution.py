@@ -492,16 +492,25 @@ def describe_table(
                 }
             )
 
-        # Fetch table-level comment via DESCRIBE FORMATTED (best effort).
+        # Fetch table-level comment and owner via DESCRIBE FORMATTED (best effort).
+        # Hive/Impala print "Comment: ..." and "Owner: ..." as formatted rows.
         description = ""
+        owner = ""
         try:
             cursor.execute(f"DESCRIBE FORMATTED {qualified}")
             for row in cursor.fetchall():
                 values = [_sql_value(cell) for cell in row]
                 key = str(values[0]).strip() if values and values[0] is not None else ""
-                if key.lower() in ("comment:", "comment") and len(values) > 1:
-                    description = str(values[1]).strip() if values[1] is not None else ""
-                    break
+                value = (
+                    str(values[1]).strip()
+                    if len(values) > 1 and values[1] is not None
+                    else ""
+                )
+                normalized = key.rstrip(":").strip().lower()
+                if normalized == "comment" and not description:
+                    description = value
+                elif normalized == "owner" and not owner:
+                    owner = value
         except Exception:
             pass
 
@@ -510,6 +519,142 @@ def describe_table(
             "columns": columns,
             "fields": fields,
             "description": description,
+            "owner": owner,
+        }
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+
+def _parse_partition_spec(spec: str) -> dict[str, str]:
+    """Parse ``dt=20261217/hr=08`` into ``{'dt': '20261217', 'hr': '08'}``.
+
+    A bare value (no ``=``) is returned as ``{'__partition__': value}``.
+    """
+    parsed: dict[str, str] = {}
+    for part in spec.split("/"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+        else:
+            key, value = "__partition__", part
+        key, value = key.strip(), value.strip()
+        if key:
+            parsed[key] = value
+    return parsed
+
+
+def show_partitions(
+    ds_row: Any,
+    database_name: str,
+    table_name: str,
+) -> dict[str, Any]:
+    """Run `SHOW PARTITIONS [db.]table` and derive partition metadata.
+
+    Returns is_partition / partition_count / latest / earliest partition and
+    one row per partition (name + row count). Row counts are computed in a
+    single ``GROUP BY`` over the partition columns when the spec format allows
+    it; otherwise they stay ``None``. Only Impala / Hive are supported.
+    """
+    source_type = ds_row["type"]
+    if source_type not in ("impala", "hive"):
+        return {
+            "ok": False,
+            "error": f"暂不支持 {source_type.upper()} 数据源；SHOW PARTITIONS 仅支持 Impala / Hive",
+        }
+    try:
+        from impala.dbapi import connect as impala_connect
+    except ImportError:
+        return {"ok": False, "error": "未安装 impyla，请在后端虚拟环境执行 pip install impyla 后重试"}
+
+    database = (database_name or "").strip()
+    table = table_name.strip()
+    if not table:
+        return {"ok": False, "error": "表名不能为空"}
+    qualified = f"{database}.{table}" if database else table
+
+    connection = None
+    cursor = None
+    try:
+        try:
+            connection = impala_connect(**impala_connect_params(ds_row))
+            cursor = connection.cursor()
+        except Exception as exc:
+            return {"ok": False, "error": f"连接数据源失败：{exc}"}
+
+        try:
+            cursor.execute(f"SHOW PARTITIONS {qualified}")
+            raw_rows = cursor.fetchall()
+        except Exception as exc:
+            return {"ok": False, "error": f"SHOW PARTITIONS {qualified} 失败：{exc}"}
+
+        # Preserve order from the engine (usually ascending); keep raw spec for display.
+        specs: list[str] = []
+        for row in raw_rows:
+            if not row:
+                continue
+            value = _sql_value(row[0])
+            spec = str(value).strip() if value is not None else ""
+            if spec and spec not in specs:
+                specs.append(spec)
+
+        parsed = [_parse_partition_spec(spec) for spec in specs]
+        # Partition columns = keys common to every spec, in first-spec order.
+        partition_columns: list[str] = []
+        if parsed and all(parsed):
+            first_keys = list(parsed[0].keys())
+            for key in first_keys:
+                if all(key in item for item in parsed):
+                    partition_columns.append(key)
+            partition_columns = [c for c in partition_columns if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", c)]
+
+        # Compute row counts per partition in one GROUP BY query.
+        counts: dict[tuple[str, ...], int] = {}
+        count_error = ""
+        if specs and partition_columns and partition_columns != ["__partition__"]:
+            select_cols = ", ".join(partition_columns)
+            try:
+                cursor.execute(
+                    f"SELECT {select_cols}, COUNT(*) FROM {qualified} GROUP BY {select_cols}"
+                )
+                for row in cursor.fetchall():
+                    values = tuple(
+                        "" if cell is None else str(_sql_value(cell))
+                        for cell in row[:-1]
+                    )
+                    try:
+                        counts[values] = int(row[-1])
+                    except (TypeError, ValueError):
+                        counts[values] = 0
+            except Exception as exc:
+                count_error = f"分区数据量统计失败：{exc}"
+
+        partitions: list[dict[str, Any]] = []
+        for spec, item in zip(specs, parsed):
+            key = tuple("" if item.get(col) is None else str(item.get(col, "")) for col in partition_columns)
+            partitions.append(
+                {
+                    "name": spec,
+                    "rowCount": counts.get(key) if partition_columns else None,
+                }
+            )
+
+        return {
+            "ok": True,
+            "isPartition": bool(specs),
+            "partitionCount": len(specs),
+            "latestPartition": specs[-1] if specs else "",
+            "earliestPartition": specs[0] if specs else "",
+            "partitions": partitions,
+            "partitionColumns": partition_columns,
+            "countError": count_error,
         }
     finally:
         if cursor is not None:

@@ -160,8 +160,25 @@ class DictionaryFieldInput(BaseModel):
     field_type: str = Field(default="", max_length=128)
     is_primary_key: bool = False
     is_nullable: bool = True
+    # default_value is kept for backward compatibility with older payloads,
+    # but the dictionary UI no longer exposes it.
     default_value: str = Field(default="", max_length=255)
     description: str = Field(default="", max_length=500)
+    is_related: bool = False
+    remark: str = Field(default="", max_length=500)
+
+
+# Inline field editing from the detail table patches only the visible columns.
+class DictionaryFieldPatch(BaseModel):
+    field_name: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    field_type: Optional[str] = Field(default=None, max_length=128)
+    description: Optional[str] = Field(default=None, max_length=500)
+    remark: Optional[str] = Field(default=None, max_length=500)
+
+
+class DictionaryPartitionInput(BaseModel):
+    partition_name: str = Field(min_length=1, max_length=512)
+    row_count: int | None = None
 
 
 class DictionaryTableInput(BaseModel):
@@ -171,9 +188,21 @@ class DictionaryTableInput(BaseModel):
     table_owner: str = Field(default="", max_length=255)
     description: str = Field(default="", max_length=1000)
     is_partition: bool = False
-    latest_partition: str = Field(default="", max_length=128)
-    earliest_partition: str = Field(default="", max_length=128)
+    partition_count: int = Field(default=0, ge=0)
+    latest_partition: str = Field(default="", max_length=512)
+    earliest_partition: str = Field(default="", max_length=512)
+    default_data_source_id: int = Field(default=0, ge=0)
+    is_deprecated: bool = False
     fields: list[DictionaryFieldInput] = Field(default_factory=list)
+    partitions: list[DictionaryPartitionInput] = Field(default_factory=list)
+
+
+# Inline editing from the list table patches one visible column at a time.
+class DictionaryTablePatch(BaseModel):
+    category: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    table_owner: Optional[str] = Field(default=None, max_length=255)
+    is_deprecated: Optional[bool] = None
 
 
 class DictionaryCategoryInput(BaseModel):
@@ -186,7 +215,25 @@ class DictionaryCategoryUpdate(BaseModel):
     sort_order: int = Field(default=0, ge=0)
 
 
+DICTIONARY_COMMENT_CATEGORIES = ("关联逻辑", "字段使用", "分区信息", "其他")
+
+
+class DictionaryCommentInput(BaseModel):
+    category: Literal["关联逻辑", "字段使用", "分区信息", "其他"] = "其他"
+    content: str = Field(min_length=1, max_length=2000)
+
+
 class DescribeTableRequest(BaseModel):
     data_source_id: int
     database_name: str = Field(default="", max_length=128)
     table_name: str = Field(min_length=1, max_length=128)
+
+
+class ShowPartitionsRequest(BaseModel):
+    data_source_id: int
+    database_name: str = Field(default="", max_length=128)
+    table_name: str = Field(min_length=1, max_length=128)
+
+
+class RefreshPartitionsRequest(BaseModel):
+    data_source_id: int
