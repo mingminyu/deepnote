@@ -134,13 +134,7 @@ export function RolesManager() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">角色权限</h1>
-          <p className="text-sm text-muted-foreground">
-            用角色统一配置菜单与操作权限，修改后对该角色下所有用户生效
-          </p>
-        </div>
+      <div className="flex items-center justify-end pt-2">
         {can("action:roles:create") ? (
           <Button size="sm" onClick={() => setEditing("new")}>
             <Plus className="h-4 w-4" /> 新建角色

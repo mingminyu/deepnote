@@ -63,8 +63,6 @@ export function DataDictionaryManager() {
 
   const [formOpen, setFormOpen] = React.useState(false);
   const [formTable, setFormTable] = React.useState<DictionaryTable | null>(null);
-  const [detail, setDetail] = React.useState<DictionaryTable | null>(null);
-  const [detailLoading, setDetailLoading] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<DictionaryTable | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const [categoryDialogOpen, setCategoryDialogOpen] = React.useState(false);
@@ -114,19 +112,6 @@ export function DataDictionaryManager() {
       .then(setCategories)
       .catch(() => setCategories([]));
   }, [canView, reloadKey]);
-
-  async function openDetail(row: DictionaryTable) {
-    setDetailLoading(true);
-    setDetail(null);
-    try {
-      const result = await getDictionaryTable(row.id);
-      setDetail(result);
-    } catch (error) {
-      toast.error(error instanceof ApiError ? error.message : "读取字段信息失败");
-    } finally {
-      setDetailLoading(false);
-    }
-  }
 
   async function openEdit(row: DictionaryTable) {
     try {
@@ -223,11 +208,11 @@ export function DataDictionaryManager() {
               <TableHead className="w-32">库名</TableHead>
               <TableHead className="w-40">表名</TableHead>
               <TableHead className="w-28">分类</TableHead>
+              <TableHead>说明</TableHead>
               <TableHead className="w-28">表归属</TableHead>
               <TableHead className="w-20 text-center">分区</TableHead>
               <TableHead className="w-28">最新分区</TableHead>
               <TableHead className="w-28">最早分区</TableHead>
-              <TableHead>说明</TableHead>
               <TableHead className="w-20 text-center">字段数</TableHead>
               <TableHead className="w-24">创建人</TableHead>
               <TableHead className="w-32">更新时间</TableHead>
@@ -256,13 +241,19 @@ export function DataDictionaryManager() {
                   <TableCell>
                     <button
                       type="button"
+                      title="在新标签页查看字段信息"
                       className="font-mono text-sm text-emerald-700 hover:underline"
-                      onClick={() => void openDetail(row)}
+                      onClick={() =>
+                        window.open(`/workspace/dictionary/?table=${row.id}`, "_blank")
+                      }
                     >
                       {row.tableName}
                     </button>
                   </TableCell>
                   <TableCell className="text-sm text-slate-600">{row.category || "—"}</TableCell>
+                  <TableCell className="max-w-md truncate text-sm text-slate-600">
+                    {row.description || "—"}
+                  </TableCell>
                   <TableCell className="text-sm text-slate-600">{row.tableOwner || "—"}</TableCell>
                   <TableCell className="text-center">
                     {row.isPartition ? (
@@ -276,9 +267,6 @@ export function DataDictionaryManager() {
                   </TableCell>
                   <TableCell className="font-mono text-xs text-slate-400">
                     {row.earliestPartition || "—"}
-                  </TableCell>
-                  <TableCell className="max-w-md truncate text-sm text-slate-600">
-                    {row.description || "—"}
                   </TableCell>
                   <TableCell className="text-center">
                     <Badge variant="secondary" className="font-normal">
@@ -339,77 +327,6 @@ export function DataDictionaryManager() {
             .catch(() => setCategories([]));
         }}
       />
-
-      <Dialog open={detail !== null || detailLoading} onOpenChange={(open) => !open && setDetail(null)}>
-        <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-4xl">
-          <DialogHeader>
-            <DialogTitle>
-              {detail ? `${detail.databaseName}.${detail.tableName}` : "字段信息"}
-            </DialogTitle>
-            <DialogDescription>{detail?.description || "手动登记的库表字段信息"}</DialogDescription>
-          </DialogHeader>
-          {detailLoading ? (
-            <div className="flex h-40 items-center justify-center text-sm text-slate-400">
-              <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> 加载中…
-            </div>
-          ) : detail ? (
-            <div className="rounded-md border">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="w-12 text-center">#</TableHead>
-                    <TableHead className="w-40">字段名</TableHead>
-                    <TableHead className="w-32">类型</TableHead>
-                    <TableHead className="w-24">约束</TableHead>
-                    <TableHead className="w-32">默认值</TableHead>
-                    <TableHead>说明</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {detail.fields?.length ? (
-                    detail.fields.map((field, index) => (
-                      <TableRow key={field.id ?? index}>
-                        <TableCell className="text-center text-xs text-slate-400">
-                          {index + 1}
-                        </TableCell>
-                        <TableCell className="font-mono text-xs">{field.fieldName}</TableCell>
-                        <TableCell className="font-mono text-xs">{field.fieldType || "—"}</TableCell>
-                        <TableCell>
-                          <div className="flex gap-1">
-                            {field.isPrimaryKey && (
-                              <Badge className="h-5 px-1.5 text-[10px]">主键</Badge>
-                            )}
-                            <Badge variant="outline" className="h-5 px-1.5 text-[10px] font-normal">
-                              {field.isNullable ? "可空" : "非空"}
-                            </Badge>
-                          </div>
-                        </TableCell>
-                        <TableCell className="font-mono text-xs text-slate-500">
-                          {field.defaultValue || "—"}
-                        </TableCell>
-                        <TableCell className="text-sm text-slate-600">
-                          {field.description || "—"}
-                        </TableCell>
-                      </TableRow>
-                    ))
-                  ) : (
-                    <TableRow>
-                      <TableCell colSpan={6} className="h-24 text-center text-xs text-slate-400">
-                        该表尚未登记字段
-                      </TableCell>
-                    </TableRow>
-                  )}
-                </TableBody>
-              </Table>
-            </div>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setDetail(null)}>
-              关闭
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       <Dialog open={deleteTarget !== null} onOpenChange={(open) => !open && setDeleteTarget(null)}>
         <DialogContent className="sm:max-w-md">

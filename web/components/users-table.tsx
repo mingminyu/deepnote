@@ -393,27 +393,6 @@ export function UsersTable() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">用户管理</h1>
-          <p className="text-sm text-muted-foreground">
-            管理账号、角色状态与菜单操作权限
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {canExport ? (
-            <Button variant="outline" size="sm" onClick={exportCsv}>
-              <Download className="h-4 w-4" /> 导出
-            </Button>
-          ) : null}
-          {canCreate ? (
-            <Button size="sm" onClick={() => setFormUser(null)}>
-              <Plus className="h-4 w-4" /> 新增用户
-            </Button>
-          ) : null}
-        </div>
-      </div>
-
       <div className="rounded-xl border bg-card shadow-sm">
         <div className="flex flex-wrap items-center gap-3 border-b p-4">
           <div className="relative w-full sm:w-72">
@@ -446,7 +425,19 @@ export function UsersTable() {
               <Trash2 className="h-4 w-4" /> 删除所选 ({selectedIds.length})
             </Button>
           ) : null}
-          <div className="ml-auto text-xs text-muted-foreground">共 {total} 条记录</div>
+          <div className="ml-auto flex items-center gap-3">
+            <span className="text-xs text-muted-foreground">共 {total} 条记录</span>
+            {canExport ? (
+              <Button variant="outline" size="sm" onClick={exportCsv}>
+                <Download className="h-4 w-4" /> 导出
+              </Button>
+            ) : null}
+            {canCreate ? (
+              <Button size="sm" onClick={() => setFormUser(null)}>
+                <Plus className="h-4 w-4" /> 新增用户
+              </Button>
+            ) : null}
+          </div>
         </div>
 
         <Table>

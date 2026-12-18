@@ -182,7 +182,7 @@ export function DataSourcesManager() {
 
   return (
     <div className="space-y-4">
-      <div className="rounded-xl border bg-card shadow-sm pt-2">
+      <div className="mt-4 rounded-xl border bg-card shadow-sm pt-2">
         <div className="flex flex-wrap items-center gap-3 px-4 py-3">
           <div className="relative w-full sm:w-72">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -209,7 +209,7 @@ export function DataSourcesManager() {
           </div>
         </div>
 
-        <Table>
+        <Table className="mt-2">
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead className="whitespace-nowrap">连接</TableHead>
