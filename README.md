@@ -14,6 +14,18 @@
 
 仓库根目录分为三个部分：`web/` 是前端工程，`backend/` 是 FastAPI 服务，`shared/catalog.json` 是前后端共用的菜单与权限唯一数据源。
 
+### 方式〇：一键脚本（推荐）
+
+```bash
+# macOS / Linux：双击或命令行执行
+./start.sh
+
+# Windows：双击 start.bat（或 cmd 中执行）
+start.bat
+```
+
+脚本会自动完成：创建并激活 `backend/.venv`、安装后端依赖、前端未构建或设置 `REBUILD=1` 时执行 `npm install && npm run build`、启动单端口服务（默认 8000）并在就绪后自动打开浏览器。自定义端口：`PORT=9000 ./start.sh` / `set PORT=9000` 后执行 `start.bat`。
+
 依赖：Node.js 18+ 与 Python 3.10+。以下命令均以仓库根目录为当前目录执行；Windows 请在 Git Bash 中运行（路径写法与本手册一致），macOS / Linux 可直接运行。若 `pip` 直连 PyPI 超时，可加 `-i https://mirrors.aliyun.com/pypi/simple/` 使用镜像源。
 
 ### 一次性安装依赖
