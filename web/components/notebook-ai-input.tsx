@@ -25,14 +25,14 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  getConfiguredModels,
+  MODEL_PROVIDERS_STORAGE_KEY,
+  type ConfiguredModel,
+} from "@/lib/model-providers";
 
-/** 占位模型列表；后续接入大模型时替换为服务端返回的可用模型。 */
-const AI_MODELS = [
-  { id: "zhipu-glmp-flash", label: "zhipu-glmp-flash" },
-  { id: "zhipu-glm-4-plus", label: "zhipu-glm-4-plus" },
-  { id: "gpt-4o-mini", label: "gpt-4o-mini" },
-  { id: "claude-3-5-sonnet", label: "claude-3-5-sonnet" },
-] as const;
+/** 当前选中模型在 localStorage 中的键（跨笔记/刷新保留）。 */
+const SELECTED_MODEL_KEY = "deepnote.analysis.selectedModel";
 
 /** AI 助手对项目/工作区的操作权限范围（占位）。 */
 const AI_SCOPES = [
@@ -70,11 +70,50 @@ const COMMAND_ITEMS: PlusItem[] = [
  */
 export function NotebookAiInput() {
   const [value, setValue] = React.useState("");
-  const [model, setModel] = React.useState<string>(AI_MODELS[0].id);
+  // 模型列表来自「AI模型 → 模型管理」中配置的模型，实现联动。
+  const [models, setModels] = React.useState<ConfiguredModel[]>([]);
+  const [model, setModel] = React.useState<string>("");
   const [scope, setScope] = React.useState<string>(AI_SCOPES[0].id);
 
+  // 首次挂载读取配置；监听 storage 事件实现同标签页内的实时联动。
+  React.useEffect(() => {
+    function refresh() {
+      const list = getConfiguredModels();
+      setModels(list);
+      setModel((current) => {
+        if (current && list.some((item) => item.id === current)) return current;
+        // 尝试沿用上次保存的选择，否则回退到第一个模型。
+        let saved = "";
+        try {
+          saved = window.localStorage.getItem(SELECTED_MODEL_KEY) ?? "";
+        } catch {
+          // ignore
+        }
+        const next = list.find((item) => item.id === saved)?.id ?? list[0]?.id ?? "";
+        return next;
+      });
+    }
+    refresh();
+    function onStorage(event: StorageEvent) {
+      if (event.key === MODEL_PROVIDERS_STORAGE_KEY || event.key === null) refresh();
+    }
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  // 保存当前选择，供下次进入/刷新时沿用。
+  function chooseModel(id: string) {
+    setModel(id);
+    try {
+      window.localStorage.setItem(SELECTED_MODEL_KEY, id);
+    } catch {
+      // ignore
+    }
+  }
+
   const modelLabel =
-    AI_MODELS.find((item) => item.id === model)?.label ?? AI_MODELS[0].label;
+    models.find((item) => item.id === model)?.label ??
+    (models.length ? models[0].label : "选择模型");
   const scopeItem =
     AI_SCOPES.find((item) => item.id === scope) ?? AI_SCOPES[0];
 
@@ -189,23 +228,34 @@ export function NotebookAiInput() {
                 <ChevronDown className="h-3 w-3 text-slate-400" />
               </button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" side="top" className="w-44 text-xs">
+            <DropdownMenuContent align="end" side="top" className="w-56 text-xs">
               <DropdownMenuLabel className="text-[11px] text-slate-400">
                 选择模型
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
-              {AI_MODELS.map((item) => (
-                <DropdownMenuItem
-                  key={item.id}
-                  onSelect={() => setModel(item.id)}
-                  className="flex items-center gap-1.5"
-                >
-                  {model === item.id && <Check className="h-3.5 w-3.5 text-emerald-600" />}
-                  <span className={model === item.id ? "font-medium text-slate-800" : ""}>
-                    {item.label}
-                  </span>
-                </DropdownMenuItem>
-              ))}
+              {models.length ? (
+                models.map((item) => (
+                  <DropdownMenuItem
+                    key={item.id}
+                    onSelect={() => chooseModel(item.id)}
+                    className="flex items-center gap-1.5"
+                  >
+                    {model === item.id && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />}
+                    <span className={model === item.id ? "font-medium text-slate-800" : ""}>
+                      {item.label}
+                    </span>
+                    <span className="ml-auto pl-2 text-[11px] text-slate-400">
+                      {item.providerName}
+                    </span>
+                  </DropdownMenuItem>
+                ))
+              ) : (
+                <div className="px-2 py-3 text-center text-[11px] leading-relaxed text-slate-400">
+                  暂无可用模型
+                  <br />
+                  请先在「AI模型 → 模型管理」中添加
+                </div>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
           <button

@@ -20,9 +20,10 @@
     {
       "key": "aiModels",
       "title": "AI模型",
-      "icon": "BrainCircuit",
+      "icon": "Box",
       "children": [
-        { "key": "aiModels.models", "title": "模型管理", "path": "/ai-models/models/" }
+        { "key": "aiModels.models", "title": "模型管理", "path": "/ai-models/models/" },
+        { "key": "aiModels.skills", "title": "技能管理", "path": "/ai-models/skills/" }
       ]
     },
     {
@@ -100,7 +101,8 @@
       "action:dataDictionary:edit",
       "action:dataDictionary:delete",
       "menu:aiModels",
-      "menu:aiModels.models"
+      "menu:aiModels.models",
+      "menu:aiModels.skills"
     ]
   }
 }

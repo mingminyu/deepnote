@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   BarChart3,
+  Box,
   BrainCircuit,
   ChevronRight,
   Database,
@@ -41,6 +42,7 @@ export interface NavItem {
 const ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   LayoutDashboard,
   ChartNoAxesCombined: BarChart3,
+  Box,
   BrainCircuit,
   UserCog,
   NotebookPen,

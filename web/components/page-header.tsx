@@ -1,12 +1,12 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 import {
   Breadcrumb,
   BreadcrumbItem,
-  BreadcrumbLink,
   BreadcrumbList,
   BreadcrumbPage,
   BreadcrumbSeparator,
@@ -30,7 +30,12 @@ export function PageHeader() {
         <Breadcrumb>
           <BreadcrumbList>
             <BreadcrumbItem className="hidden md:block">
-              <BreadcrumbLink href="/">Deepnote</BreadcrumbLink>
+              <Link
+                href="/workspace/analysis/"
+                className="transition-colors hover:text-foreground"
+              >
+                Deepnote
+              </Link>
             </BreadcrumbItem>
             <BreadcrumbSeparator className="hidden md:block" />
             {found ? (
