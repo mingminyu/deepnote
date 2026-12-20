@@ -19,6 +19,7 @@ export interface AppUser {
   username: string;
   name: string;
   department: string;
+  avatar: string;
   role_id: number;
   role_code: string;
   role_name: string;

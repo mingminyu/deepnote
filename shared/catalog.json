@@ -11,10 +11,12 @@
     },
     {
       "key": "dataSources",
-      "title": "数据源",
+      "title": "数据应用",
       "icon": "Database",
       "children": [
-        { "key": "dataSources.connections", "title": "连接管理", "path": "/datasources/connections/" }
+        { "key": "dataSources.connections", "title": "数据连接", "path": "/datasources/connections/" },
+        { "key": "dataSources.features", "title": "特征仓库", "path": "/datasources/features/" },
+        { "key": "dataSources.datasets", "title": "数据集", "path": "/datasources/datasets/" }
       ]
     },
     {
@@ -62,6 +64,17 @@
       ]
     },
     {
+      "key": "features",
+      "title": "特征仓库",
+      "actions": [
+        { "key": "view", "title": "查看特征" },
+        { "key": "create", "title": "新建特征" },
+        { "key": "edit", "title": "编辑特征" },
+        { "key": "delete", "title": "删除特征" },
+        { "key": "build", "title": "构建特征" }
+      ]
+    },
+    {
       "key": "dataDictionary",
       "title": "数据字典",
       "actions": [
@@ -88,6 +101,8 @@
       "menu:workspace",
       "menu:dataSources",
       "menu:dataSources.connections",
+      "menu:dataSources.features",
+      "menu:dataSources.datasets",
       "action:dataSources:view",
       "action:dataSources:create",
       "action:dataSources:edit",
@@ -96,6 +111,11 @@
       "action:dataSources:share",
       "menu:workspace.analysis",
       "menu:workspace.dictionary",
+      "action:features:view",
+      "action:features:create",
+      "action:features:edit",
+      "action:features:delete",
+      "action:features:build",
       "action:dataDictionary:view",
       "action:dataDictionary:create",
       "action:dataDictionary:edit",

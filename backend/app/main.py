@@ -18,7 +18,13 @@ OUT_DIR = PROJECT_ROOT / "web" / "out"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    yield
+    from .feature_scheduler import start_scheduler, stop_scheduler
+
+    start_scheduler()
+    try:
+        yield
+    finally:
+        stop_scheduler()
 
 
 app = FastAPI(title="Deepnote API", version="1.0.0", lifespan=lifespan)

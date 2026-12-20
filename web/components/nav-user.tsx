@@ -2,15 +2,10 @@
 
 import * as React from "react";
 import { createPortal } from "react-dom";
-import {
-  ChevronsUpDown,
-  CreditCard,
-  LogOut,
-  Settings2,
-  UserRound,
-} from "lucide-react";
+import { ChevronsUpDown, LogOut, UserRound } from "lucide-react";
 
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { AccountSettingsDialog } from "@/components/account-settings-dialog";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   SidebarMenu,
   SidebarMenuButton,
@@ -18,6 +13,7 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { signOutAndRedirect, useSession } from "@/lib/auth";
+import { parseAvatar } from "@/lib/avatars";
 import { cn } from "@/lib/utils";
 
 const MENU_WIDTH = 256;
@@ -40,6 +36,7 @@ export function NavUser() {
   const user = data.user;
 
   const [open, setOpen] = React.useState(false);
+  const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [mounted, setMounted] = React.useState(false);
   const [pos, setPos] = React.useState<{ left: number; top: number } | null>(null);
   const triggerRef = React.useRef<HTMLButtonElement>(null);
@@ -110,12 +107,15 @@ export function NavUser() {
   if (!user) return null;
 
   const email = `@${user.username}`;
-  const initial = user.name.slice(0, 1);
+  const avatarView = parseAvatar(user.avatar || "");
 
-  const avatar = (
-    <Avatar className={cn("shrink-0 rounded-lg", collapsed ? "size-8" : "size-8")}>
-      <AvatarFallback className="rounded-lg bg-gradient-to-br from-emerald-400 to-teal-600 text-xs font-semibold text-white">
-        {initial}
+  const renderAvatar = (sizeClass: string, textClass: string) => (
+    <Avatar className={cn("shrink-0 rounded-lg", sizeClass)}>
+      {avatarView.src ? <AvatarImage src={avatarView.src} alt={user.name} /> : null}
+      <AvatarFallback
+        className={cn("rounded-lg", avatarView.className, textClass)}
+      >
+        {avatarView.fallback || user.name.slice(0, 1)}
       </AvatarFallback>
     </Avatar>
   );
@@ -135,11 +135,7 @@ export function NavUser() {
     >
       {/* User header */}
       <div className="flex items-center gap-2.5 px-2 py-2">
-        <Avatar className="size-9 shrink-0 rounded-lg">
-          <AvatarFallback className="rounded-lg bg-gradient-to-br from-emerald-400 to-teal-600 text-sm font-semibold text-white">
-            {initial}
-          </AvatarFallback>
-        </Avatar>
+        {renderAvatar("size-9", "text-sm font-semibold")}
         <div className="grid min-w-0 flex-1 leading-tight">
           <span className="truncate text-sm font-medium">{user.name}</span>
           <span className="truncate text-xs text-muted-foreground">{email}</span>
@@ -153,33 +149,12 @@ export function NavUser() {
         role="menuitem"
         onClick={() => {
           setOpen(false);
-          window.location.assign("/system/users/");
+          setSettingsOpen(true);
         }}
         className="flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left text-sm outline-none transition-colors hover:bg-accent hover:text-accent-foreground"
       >
         <UserRound className="size-4 shrink-0 text-muted-foreground" />
         账户设置
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        onClick={() => {
-          setOpen(false);
-          window.location.assign("/system/roles/");
-        }}
-        className="flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left text-sm outline-none transition-colors hover:bg-accent hover:text-accent-foreground"
-      >
-        <Settings2 className="size-4 shrink-0 text-muted-foreground" />
-        角色权限
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        onClick={() => setOpen(false)}
-        className="flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left text-sm outline-none transition-colors hover:bg-accent hover:text-accent-foreground"
-      >
-        <CreditCard className="size-4 shrink-0 text-muted-foreground" />
-        订阅与账单
       </button>
 
       <div className="my-1 h-px bg-border" />
@@ -200,38 +175,41 @@ export function NavUser() {
   );
 
   return (
-    <SidebarMenu>
-      <SidebarMenuItem>
-        <SidebarMenuButton
-          ref={triggerRef}
-          size="lg"
-          onClick={() => setOpen((value) => !value)}
-          aria-expanded={open}
-          className={cn(
-            "min-w-0",
-            collapsed && "size-9 justify-center p-0",
-            open && "bg-sidebar-accent text-sidebar-accent-foreground"
-          )}
-          title={collapsed ? `${user.name} · ${user.role_name}` : undefined}
-        >
-          {avatar}
-          {!collapsed ? (
-            <>
-              <span className="grid min-w-0 flex-1 text-left leading-tight">
-                <span className="truncate text-sm font-medium">{user.name}</span>
-                <span className="truncate text-[11px] text-sidebar-foreground/70">
-                  {email}
+    <>
+      <SidebarMenu>
+        <SidebarMenuItem>
+          <SidebarMenuButton
+            ref={triggerRef}
+            size="lg"
+            onClick={() => setOpen((value) => !value)}
+            aria-expanded={open}
+            className={cn(
+              "min-w-0",
+              collapsed && "size-9 justify-center p-0",
+              open && "bg-sidebar-accent text-sidebar-accent-foreground"
+            )}
+            title={collapsed ? `${user.name} · ${user.role_name}` : undefined}
+          >
+            {renderAvatar("size-8", "text-xs font-semibold")}
+            {!collapsed ? (
+              <>
+                <span className="grid min-w-0 flex-1 text-left leading-tight">
+                  <span className="truncate text-sm font-medium">{user.name}</span>
+                  <span className="truncate text-[11px] text-sidebar-foreground/70">
+                    {email}
+                  </span>
                 </span>
-              </span>
-              <ChevronsUpDown className="size-4 shrink-0 text-muted-foreground" />
-            </>
-          ) : null}
-        </SidebarMenuButton>
-      </SidebarMenuItem>
+                <ChevronsUpDown className="size-4 shrink-0 text-muted-foreground" />
+              </>
+            ) : null}
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+      </SidebarMenu>
 
       {open && mounted && typeof document !== "undefined"
         ? createPortal(menu, document.body)
         : null}
-    </SidebarMenu>
+      <AccountSettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />
+    </>
   );
 }

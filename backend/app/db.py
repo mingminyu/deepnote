@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     password_enc  TEXT NOT NULL DEFAULT '',
     department    TEXT NOT NULL DEFAULT '',
+    avatar        TEXT NOT NULL DEFAULT '',
     role_id       INTEGER NOT NULL REFERENCES roles(id),
     is_active     INTEGER NOT NULL DEFAULT 1,
     created_at    TEXT NOT NULL,
@@ -153,6 +154,135 @@ CREATE TABLE IF NOT EXISTS data_dictionary_categories (
     created_at    TEXT NOT NULL
 );
 
+-- Feature store: one row per feature definition. `sql_text` returns cust_no,
+-- dt and a value column; `value_column` picks which output column becomes
+-- feature_value when the label table is written back to the warehouse.
+-- Feature values are NOT stored locally -- the build writes them into the
+-- long-format label table (cust_no, dt, feature_name, feature_value,
+-- batchdate) in the warehouse, so the 数据集 module can pivot a wide table.
+CREATE TABLE IF NOT EXISTS feature_definitions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL UNIQUE,
+    category        TEXT NOT NULL DEFAULT '',
+    subcategory     TEXT NOT NULL DEFAULT '',
+    -- 0 = standalone feature; > 0 = a variable of feature_groups[id].
+    group_id        INTEGER NOT NULL DEFAULT 0,
+    data_source_id  INTEGER NOT NULL DEFAULT 0,
+    value_column    TEXT NOT NULL DEFAULT '',
+    data_type       TEXT NOT NULL DEFAULT 'STRING',
+    sql_text        TEXT NOT NULL DEFAULT '',
+    target_table    TEXT NOT NULL DEFAULT '',
+    batch_date      TEXT NOT NULL DEFAULT '',
+    description     TEXT NOT NULL DEFAULT '',
+    owner_id        INTEGER NOT NULL DEFAULT 0,
+    is_active       INTEGER NOT NULL DEFAULT 1,
+    -- Dimensions are the key columns of the label table, chosen via checkboxes.
+    -- cust_no is always present; dt is optional. Stored as a comma list.
+    dimensions      TEXT NOT NULL DEFAULT 'cust_no,dt',
+    -- Scheduling: type daily|weekly|interval, time HH:MM, weekday 1-7,
+    -- interval in minutes. next_run_at is an ISO string (lexicographically
+    -- comparable) claimed by the scheduler before each run.
+    schedule_enabled INTEGER NOT NULL DEFAULT 0,
+    schedule_type   TEXT NOT NULL DEFAULT 'daily',
+    schedule_time   TEXT NOT NULL DEFAULT '02:00',
+    schedule_weekday INTEGER NOT NULL DEFAULT 1,
+    schedule_interval_minutes INTEGER NOT NULL DEFAULT 60,
+    next_run_at     TEXT,
+    last_run_at     TEXT,
+    last_build_at   TEXT,
+    last_build_rows INTEGER NOT NULL DEFAULT 0,
+    last_build_status TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+-- Feature groups: one SQL definition that yields several feature variables.
+-- The group owns the shared SQL / data source / dimensions / target table /
+-- batch date / schedule. Each variable is a row in feature_definitions with
+-- group_id pointing here; the shared fields are mirrored onto those rows so
+-- the existing per-feature build/preview/history logic keeps working.
+CREATE TABLE IF NOT EXISTS feature_groups (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL UNIQUE,
+    description     TEXT NOT NULL DEFAULT '',
+    category        TEXT NOT NULL DEFAULT '',
+    data_source_id  INTEGER NOT NULL DEFAULT 0,
+    sql_text        TEXT NOT NULL DEFAULT '',
+    dimensions      TEXT NOT NULL DEFAULT 'cust_no,dt',
+    target_table    TEXT NOT NULL DEFAULT '',
+    batch_date      TEXT NOT NULL DEFAULT '',
+    schedule_enabled INTEGER NOT NULL DEFAULT 0,
+    schedule_type   TEXT NOT NULL DEFAULT 'daily',
+    schedule_time   TEXT NOT NULL DEFAULT '02:00',
+    schedule_weekday INTEGER NOT NULL DEFAULT 1,
+    schedule_interval_minutes INTEGER NOT NULL DEFAULT 60,
+    next_run_at     TEXT,
+    last_run_at     TEXT,
+    last_build_at   TEXT,
+    last_build_status TEXT NOT NULL DEFAULT '',
+    owner_id        INTEGER NOT NULL DEFAULT 0,
+    is_active       INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+-- Per-user favorites of feature groups (personal, not shared).
+CREATE TABLE IF NOT EXISTS feature_group_favorites (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id    INTEGER NOT NULL REFERENCES feature_groups(id) ON DELETE CASCADE,
+    user_id     INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE (group_id, user_id)
+);
+
+-- Per-user authorization on a feature group: view / run / edit.
+-- Owner always has full access regardless of rows here. A group with no rows
+-- is treated as "inherit global role" for backward compatibility.
+CREATE TABLE IF NOT EXISTS feature_group_permissions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id    INTEGER NOT NULL REFERENCES feature_groups(id) ON DELETE CASCADE,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    permission  TEXT NOT NULL CHECK (permission IN ('view', 'run', 'edit')),
+    created_at  TEXT NOT NULL,
+    UNIQUE (group_id, user_id)
+);
+
+-- Feature categories: shared label list, referenced by name string.
+CREATE TABLE IF NOT EXISTS feature_categories (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
+-- Feature subclasses: second-level taxonomy nested under a category. Each
+-- subclass belongs to one category (by name); names are unique within a
+-- category. Features reference both category and subcategory by name string.
+CREATE TABLE IF NOT EXISTS feature_subcategories (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    category    TEXT NOT NULL DEFAULT '',
+    name        TEXT NOT NULL,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    UNIQUE (category, name)
+);
+
+-- Append-only build log so a feature's recomputations stay traceable.
+CREATE TABLE IF NOT EXISTS feature_builds (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    feature_id    INTEGER NOT NULL REFERENCES feature_definitions(id) ON DELETE CASCADE,
+    feature_name  TEXT NOT NULL,
+    batch_date    TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL CHECK (status IN ('success', 'failed')),
+    row_count     INTEGER NOT NULL DEFAULT 0,
+    error         TEXT NOT NULL DEFAULT '',
+    sql_text      TEXT NOT NULL DEFAULT '',
+    elapsed_ms    INTEGER NOT NULL DEFAULT 0,
+    built_by      INTEGER NOT NULL DEFAULT 0,
+    build_trigger TEXT NOT NULL DEFAULT 'manual',
+    created_at    TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS data_dictionary_fields (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id      INTEGER NOT NULL REFERENCES data_dictionary_tables(id) ON DELETE CASCADE,
@@ -179,6 +309,10 @@ CREATE INDEX IF NOT EXISTS idx_data_dictionary_tables_updated ON data_dictionary
 CREATE INDEX IF NOT EXISTS idx_data_dictionary_fields_table ON data_dictionary_fields(table_id, sort_order);
 CREATE INDEX IF NOT EXISTS idx_data_dictionary_partitions_table ON data_dictionary_partitions(table_id, sort_order);
 CREATE INDEX IF NOT EXISTS idx_data_dictionary_comments_table ON data_dictionary_comments(table_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_feature_definitions_category ON feature_definitions(category);
+CREATE INDEX IF NOT EXISTS idx_feature_builds_feature ON feature_builds(feature_id, created_at);
+-- subclass index is created after migrations so old databases can be upgraded first.
+-- schedule index is created after migrations so old databases can be upgraded first.
 -- favorites index is created after migrations so old databases can be upgraded first.
 
 -- Analysis workspace (Notebook-style). Directories are owned per user and may
@@ -288,6 +422,36 @@ def _table_sql(name: str) -> str:
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+
+        # Existing databases created before account avatars need the column.
+        user_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "avatar" not in user_columns:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''"
+            )
+
+        # Menu regroup: 特征仓库 moved from 工作台 to 数据应用, so its permission
+        # key changed from menu:workspace.features to menu:dataSources.features.
+        # Preserve grants/denies already stored for built-in or custom roles.
+        conn.execute(
+            "INSERT OR IGNORE INTO role_permissions (role_id, permission_key) "
+            "SELECT role_id, 'menu:dataSources.features' FROM role_permissions "
+            "WHERE permission_key = 'menu:workspace.features'"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO user_permissions (user_id, permission_key, mode) "
+            "SELECT user_id, 'menu:dataSources.features', mode FROM user_permissions "
+            "WHERE permission_key = 'menu:workspace.features'"
+        )
+        conn.execute(
+            "DELETE FROM role_permissions WHERE permission_key = 'menu:workspace.features'"
+        )
+        conn.execute(
+            "DELETE FROM user_permissions WHERE permission_key = 'menu:workspace.features'"
+        )
 
         # Additive migrations for databases created before the enable/disable
         # flag and the owner column existed.
@@ -433,10 +597,71 @@ def init_db() -> None:
             if col[0] not in field_columns:
                 conn.execute(f"ALTER TABLE data_dictionary_fields ADD COLUMN {col[0]} {col[1]}")
 
+        # Feature store dimensions + scheduling. Existing databases created
+        # before these fields keep their definitions (default cust_no + dt,
+        # scheduling off) and gain the new columns additively.
+        feature_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(feature_definitions)").fetchall()
+        }
+        for col in (
+            ("subcategory", "TEXT NOT NULL DEFAULT ''"),
+            ("group_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("data_type", "TEXT NOT NULL DEFAULT 'STRING'"),
+            ("dimensions", "TEXT NOT NULL DEFAULT 'cust_no,dt'"),
+            ("schedule_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("schedule_type", "TEXT NOT NULL DEFAULT 'daily'"),
+            ("schedule_time", "TEXT NOT NULL DEFAULT '02:00'"),
+            ("schedule_weekday", "INTEGER NOT NULL DEFAULT 1"),
+            ("schedule_interval_minutes", "INTEGER NOT NULL DEFAULT 60"),
+            ("next_run_at", "TEXT"),
+            ("last_run_at", "TEXT"),
+        ):
+            if col[0] not in feature_columns:
+                conn.execute(f"ALTER TABLE feature_definitions ADD COLUMN {col[0]} {col[1]}")
+        # Existing feature_groups predating category keep their data; add it
+        # additively so old databases gain the column without a rebuild.
+        group_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(feature_groups)").fetchall()
+        }
+        if "category" not in group_columns:
+            conn.execute(
+                "ALTER TABLE feature_groups ADD COLUMN category TEXT NOT NULL DEFAULT ''"
+            )
+        build_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(feature_builds)").fetchall()
+        }
+        if "build_trigger" not in build_columns:
+            conn.execute(
+                "ALTER TABLE feature_builds ADD COLUMN build_trigger TEXT NOT NULL DEFAULT 'manual'"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_feature_definitions_schedule "
+            "ON feature_definitions(schedule_enabled, next_run_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_feature_definitions_subcategory "
+            "ON feature_definitions(category, subcategory)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_feature_definitions_group "
+            "ON feature_definitions(group_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_feature_groups_schedule "
+            "ON feature_groups(schedule_enabled, next_run_at)"
+        )
+
         # favorites index depends on columns introduced by the schema/migrations.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_data_dictionary_favorites_table "
             "ON data_dictionary_favorites(table_id, user_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_feature_group_favorites_group "
+            "ON feature_group_favorites(group_id, user_id)"
         )
 
         for code, name, description in (

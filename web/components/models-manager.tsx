@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ProviderIcon, VendorIcon } from "@/components/provider-icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -498,7 +499,7 @@ function AddProviderDialog({
         </DialogHeader>
 
         <Tabs value={tab} onValueChange={(v) => setTab(v as "builtin" | "custom")}>
-          <TabsList className="h-auto w-full justify-start gap-1 p-1">
+          <TabsList className="grid h-auto w-full grid-cols-2 gap-1 p-1">
             <TabsTrigger value="builtin" disabled={isEdit && provider?.kind !== "builtin"}>
               第三方模型提供商
             </TabsTrigger>
@@ -696,35 +697,62 @@ export function ModelsManager() {
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">填入各提供商的 API 密钥即可使用其模型。</p>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        {providers.map((provider) => (
-          <div
-            key={provider.id}
-            className="flex min-h-[126px] flex-col justify-between rounded-xl border bg-card p-5 shadow-sm transition-shadow hover:shadow-md"
-          >
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="truncate text-base font-medium">{provider.name}</span>
-              {provider.kind === "custom" ? (
-                <Badge variant="secondary" className="font-normal">
-                  自定义
-                </Badge>
-              ) : null}
-              <StatusHint status={provider.status} />
+        {providers.map((provider) => {
+          const usableModels = (provider.models ?? []).filter((m) => (m.modelId ?? "").trim());
+          return (
+            <div
+              key={provider.id}
+              className="flex min-h-[126px] flex-col justify-between gap-3 rounded-xl border bg-card p-5 shadow-sm transition-shadow hover:shadow-md"
+            >
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <ProviderIcon provider={provider} className="size-5 shrink-0" />
+                  <span className="truncate text-base font-medium">{provider.name}</span>
+                  {provider.kind === "custom" ? (
+                    <Badge variant="secondary" className="font-normal">
+                      自定义
+                    </Badge>
+                  ) : null}
+                  <StatusHint status={provider.status} />
+                </div>
+                {usableModels.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {usableModels.map((model, index) => (
+                      <Badge
+                        key={`${model.modelId}-${index}`}
+                        variant="outline"
+                        className="gap-1 font-normal"
+                        title={model.modelId}
+                      >
+                        <VendorIcon
+                          name={`${model.modelId} ${model.displayName ?? ""}`}
+                        />
+                        <span className="max-w-[180px] truncate">
+                          {(model.displayName ?? "").trim() || model.modelId}
+                        </span>
+                      </Badge>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground">暂无可用模型</p>
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <Button variant="outline" size="sm" onClick={() => openEdit(provider)}>
+                  编辑
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-destructive hover:text-destructive"
+                  onClick={() => setDeleteTarget(provider)}
+                >
+                  删除
+                </Button>
+              </div>
             </div>
-            <div className="flex items-center justify-end gap-2">
-              <Button variant="outline" size="sm" onClick={() => openEdit(provider)}>
-                编辑
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-destructive hover:text-destructive"
-                onClick={() => setDeleteTarget(provider)}
-              >
-                删除
-              </Button>
-            </div>
-          </div>
-        ))}
+          );
+        })}
 
         <button
           type="button"

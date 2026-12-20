@@ -1,6 +1,9 @@
 """REST API: authentication, users, roles, data sources and permissions."""
 
+import base64
+import binascii
 import json
+import re
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
@@ -15,6 +18,7 @@ from .auth import (
 from .catalog import ALL_PERMISSIONS, CATALOG, VALID_KEYS
 from .db import connect, now_iso
 from .schemas import (
+    AvatarUpdate,
     DataSourceActiveUpdate,
     DataSourceCreate,
     DataSourceEntry,
@@ -35,6 +39,35 @@ USER_SELECT = (
     "FROM users u JOIN roles r ON r.id = u.role_id "
 )
 
+AVATAR_DATA_URL = re.compile(
+    r"^data:image/(png|jpeg|jpg|gif|webp);base64,(.+)$", re.IGNORECASE | re.DOTALL
+)
+AVATAR_SIGNATURES = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"RIFF",
+)
+
+
+def normalize_avatar(value: str) -> str:
+    """Accept an empty value (default avatar) or a small image data URL."""
+    if not value:
+        return ""
+    match = AVATAR_DATA_URL.fullmatch(value)
+    if not match:
+        raise HTTPException(status_code=400, detail="头像仅支持 PNG / JPEG / GIF / WebP 图片")
+    try:
+        raw = base64.b64decode(match.group(2), validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="头像图片数据无效")
+    if not raw or len(raw) > 1024 * 1024:
+        raise HTTPException(status_code=400, detail="头像图片不能超过 1 MB")
+    if not any(raw.startswith(signature) for signature in AVATAR_SIGNATURES):
+        raise HTTPException(status_code=400, detail="头像图片格式不受支持")
+    return value
+
 
 # --------------------------------------------------------------------------- #
 # Auth helpers
@@ -45,6 +78,7 @@ def public_user(row: Any) -> dict[str, Any]:
         "username": row["username"],
         "name": row["name"],
         "department": row["department"],
+        "avatar": row["avatar"] if "avatar" in row.keys() else "",
         "role_id": row["role_id"],
         "role_code": row["role_code"],
         "role_name": row["role_name"],
@@ -152,6 +186,20 @@ def me(user: dict[str, Any] = Depends(current_user)):
         "permissions": permissions,
         "is_admin": user["role_code"] == "admin",
     }
+
+
+@router.put("/auth/avatar")
+def update_avatar(
+    body: AvatarUpdate, user: dict[str, Any] = Depends(current_user)
+):
+    avatar = normalize_avatar(body.avatar)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE users SET avatar = ?, updated_at = ? WHERE id = ?",
+            (avatar, now_iso(), user["id"]),
+        )
+        row = conn.execute(USER_SELECT + "WHERE u.id = ?", (user["id"],)).fetchone()
+    return public_user(row)
 
 
 @router.get("/catalog")
@@ -1000,6 +1048,8 @@ def set_data_source_shares(
 # keeps the shared auth / data-source helpers available without duplication.
 from .notebook_api import router as analysis_router  # noqa: E402
 from .dictionary_api import router as dictionary_router  # noqa: E402
+from .feature_api import router as feature_router  # noqa: E402
 
 router.include_router(analysis_router)
 router.include_router(dictionary_router)
+router.include_router(feature_router)

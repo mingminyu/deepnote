@@ -27,6 +27,10 @@ class UserUpdate(BaseModel):
     password: Optional[str] = Field(default=None, max_length=128)
 
 
+class AvatarUpdate(BaseModel):
+    avatar: str = Field(default="", max_length=2_000_000)
+
+
 class PermissionOverrides(BaseModel):
     # key -> grant | deny. Only deltas from the role baseline are stored.
     overrides: dict[str, Literal["grant", "deny"]] = Field(default_factory=dict)
@@ -203,6 +207,153 @@ class DictionaryTablePatch(BaseModel):
     description: Optional[str] = Field(default=None, max_length=1000)
     table_owner: Optional[str] = Field(default=None, max_length=255)
     is_deprecated: Optional[bool] = None
+
+
+# --------------------------------------------------------------------------- #
+# Feature store (SQL-defined features + warehouse label-table write-back)
+# --------------------------------------------------------------------------- #
+class FeatureCategoryInput(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    sort_order: int = Field(default=0, ge=0)
+
+
+class FeatureCategoryUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    sort_order: int = Field(default=0, ge=0)
+
+
+class FeatureSubcategoryInput(BaseModel):
+    category: str = Field(default="", max_length=64)
+    name: str = Field(min_length=1, max_length=64)
+    sort_order: int = Field(default=0, ge=0)
+
+
+class FeatureSubcategoryUpdate(BaseModel):
+    category: str = Field(default="", max_length=64)
+    name: str = Field(min_length=1, max_length=64)
+    sort_order: int = Field(default=0, ge=0)
+
+
+class FeatureVariableInput(BaseModel):
+    """One variable produced by a feature group's shared SQL."""
+    id: Optional[int] = None
+    name: str = Field(min_length=1, max_length=128)
+    value_column: str = Field(default="", max_length=128)
+    data_type: str = Field(default="STRING", max_length=32)
+    category: str = Field(default="", max_length=64)
+    subcategory: str = Field(default="", max_length=64)
+    description: str = Field(default="", max_length=1000)
+    is_active: bool = True
+
+
+class FeatureGroupInput(BaseModel):
+    """A group whose SQL yields multiple feature variables (columns)."""
+    name: str = Field(min_length=1, max_length=128)
+    description: str = Field(default="", max_length=1000)
+    category: str = Field(default="", max_length=64)
+    data_source_id: int = Field(default=0, ge=0)
+    sql_text: str = Field(default="", max_length=100_000)
+    dimensions: list[str] = Field(default_factory=lambda: ["cust_no"])
+    target_table: str = Field(default="", max_length=255)
+    batch_date: str = Field(default="", max_length=64)
+    variables: list[FeatureVariableInput] = Field(default_factory=list)
+    is_active: bool = True
+    schedule_enabled: bool = False
+    schedule_type: str = Field(default="daily", max_length=16)
+    schedule_time: str = Field(default="02:00", max_length=5)
+    schedule_weekday: int = Field(default=1, ge=1, le=7)
+    schedule_interval_minutes: int = Field(default=60, ge=1, le=10080)
+
+
+class FeatureGroupPreviewRequest(BaseModel):
+    """Validate a group's SQL against all variable value columns + dimensions."""
+    data_source_id: int
+    sql: str
+    dimensions: list[str] = Field(default_factory=lambda: ["cust_no"])
+    value_columns: list[str] = Field(default_factory=list)
+
+
+class FeatureGroupBuildRequest(BaseModel):
+    batch_date: str = Field(default="", max_length=64)
+    batch_date_end: str = Field(default="", max_length=64)  # optional range end (inclusive)
+    variable_ids: list[int] = Field(default_factory=list)
+    trigger: str = Field(default="manual", max_length=16)  # manual | backfill
+
+
+class FeatureGroupPermissionInput(BaseModel):
+    user_id: int
+    permission: str = Field(max_length=16)  # view | run | edit
+
+
+class FeatureGroupPermissionsInput(BaseModel):
+    items: list[FeatureGroupPermissionInput] = Field(default_factory=list)
+
+
+class FeatureGroupScheduleRequest(BaseModel):
+    enabled: Optional[bool] = None
+    schedule_type: Optional[str] = Field(default=None, max_length=16)
+    schedule_time: Optional[str] = Field(default=None, max_length=5)
+    schedule_weekday: Optional[int] = Field(default=None, ge=1, le=7)
+    schedule_interval_minutes: Optional[int] = Field(default=None, ge=1, le=10080)
+
+
+class FeatureInput(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    category: str = Field(default="", max_length=64)
+    subcategory: str = Field(default="", max_length=64)
+    data_source_id: int = Field(default=0, ge=0)
+    value_column: str = Field(default="", max_length=128)
+    data_type: str = Field(default="STRING", max_length=32)
+    sql_text: str = Field(default="", max_length=100_000)
+    target_table: str = Field(default="", max_length=255)
+    batch_date: str = Field(default="", max_length=64)
+    description: str = Field(default="", max_length=1000)
+    is_active: bool = True
+    dimensions: list[str] = Field(default_factory=lambda: ["cust_no"])
+    schedule_enabled: bool = False
+    schedule_type: str = Field(default="daily", max_length=16)
+    schedule_time: str = Field(default="02:00", max_length=5)
+    schedule_weekday: int = Field(default=1, ge=1, le=7)
+    schedule_interval_minutes: int = Field(default=60, ge=1, le=10080)
+
+
+class FeaturePatch(BaseModel):
+    """Inline edit of one visible list column."""
+    category: Optional[str] = Field(default=None, max_length=64)
+    subcategory: Optional[str] = Field(default=None, max_length=64)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    is_active: Optional[bool] = None
+    batch_date: Optional[str] = Field(default=None, max_length=64)
+    schedule_enabled: Optional[bool] = None
+    schedule_type: Optional[str] = Field(default=None, max_length=16)
+    schedule_time: Optional[str] = Field(default=None, max_length=5)
+    schedule_weekday: Optional[int] = Field(default=None, ge=1, le=7)
+    schedule_interval_minutes: Optional[int] = Field(default=None, ge=1, le=10080)
+
+
+class FeaturePreviewRequest(BaseModel):
+    data_source_id: int
+    sql: str
+    value_column: str = Field(default="", max_length=128)
+    dimensions: list[str] = Field(default_factory=lambda: ["cust_no"])
+
+
+class FeatureBuildRequest(BaseModel):
+    batch_date: str = Field(default="", max_length=64)
+
+
+class FeatureBatchBuildRequest(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    batch_date: str = Field(default="", max_length=64)
+
+
+class FeatureScheduleRequest(BaseModel):
+    """Enable/disable or update a feature's schedule without editing SQL."""
+    enabled: Optional[bool] = None
+    schedule_type: Optional[str] = Field(default=None, max_length=16)
+    schedule_time: Optional[str] = Field(default=None, max_length=5)
+    schedule_weekday: Optional[int] = Field(default=None, ge=1, le=7)
+    schedule_interval_minutes: Optional[int] = Field(default=None, ge=1, le=10080)
 
 
 class DictionaryCategoryInput(BaseModel):
