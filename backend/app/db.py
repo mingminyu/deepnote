@@ -165,7 +165,7 @@ CREATE TABLE IF NOT EXISTS feature_definitions (
     name            TEXT NOT NULL UNIQUE,
     category        TEXT NOT NULL DEFAULT '',
     subcategory     TEXT NOT NULL DEFAULT '',
-    -- 0 = standalone feature; > 0 = a variable of feature_groups[id].
+    -- 所属特征组 id（>0）；旧库中的 0 会在 init_db() 迁移时逐条建组归拢。
     group_id        INTEGER NOT NULL DEFAULT 0,
     data_source_id  INTEGER NOT NULL DEFAULT 0,
     value_column    TEXT NOT NULL DEFAULT '',
@@ -386,6 +386,37 @@ CREATE TABLE IF NOT EXISTS analysis_notebook_permission_requests (
     resolved_at  TEXT,
     resolved_by  INTEGER
 );
+
+-- Datasets: reusable analysis tables created in three ways —
+--   upload : local CSV / Excel parsed and loaded into a new Impala/Hive table
+--   table  : an existing Impala/Hive table registered by database + table name
+--   feature: selected feature-store features materialised into a wide table
+-- Columns are stored as JSON: [{"name": ..., "type": ..., "comment": ...}].
+-- Name is unique per owner so private datasets do not collide across users.
+CREATE TABLE IF NOT EXISTS datasets (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    source_type     TEXT NOT NULL CHECK (source_type IN ('upload', 'table', 'feature')),
+    data_source_id  INTEGER NOT NULL DEFAULT 0,
+    database_name   TEXT NOT NULL DEFAULT '',
+    table_name      TEXT NOT NULL DEFAULT '',
+    columns_json    TEXT NOT NULL DEFAULT '[]',
+    row_count       INTEGER NOT NULL DEFAULT 0,
+    sql_text        TEXT NOT NULL DEFAULT '',
+    feature_ids     TEXT NOT NULL DEFAULT '[]',
+    batch_date      TEXT NOT NULL DEFAULT '',
+    batch_date_end  TEXT NOT NULL DEFAULT '',
+    file_name       TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'success' CHECK (status IN ('success', 'failed')),
+    error           TEXT NOT NULL DEFAULT '',
+    is_favorite     INTEGER NOT NULL DEFAULT 0,
+    owner_id        INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    UNIQUE (owner_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_datasets_owner ON datasets(owner_id);
 
 CREATE INDEX IF NOT EXISTS idx_analysis_dirs_owner ON analysis_dirs(owner_id);
 CREATE INDEX IF NOT EXISTS idx_analysis_notebooks_owner ON analysis_notebooks(owner_id);
@@ -637,6 +668,57 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE feature_builds ADD COLUMN build_trigger TEXT NOT NULL DEFAULT 'manual'"
             )
+        # Datasets created before the feature time-range upgrade only had a
+        # single batch_date; keep them intact and add the optional end date.
+        dataset_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(datasets)").fetchall()
+        }
+        if "batch_date_end" not in dataset_columns:
+            conn.execute(
+                "ALTER TABLE datasets ADD COLUMN batch_date_end TEXT NOT NULL DEFAULT ''"
+            )
+        # 所有特征必须归属特征组：旧库中的独立特征（group_id = 0）逐条迁移为
+        # 单变量特征组，保留 SQL / 维度 / 目标表 / 调度；构建历史按 feature_id
+        # 关联，不受影响。迁移后不存在独立特征。
+        orphan_features = conn.execute(
+            "SELECT * FROM feature_definitions "
+            "WHERE group_id = 0 OR group_id IS NULL ORDER BY id"
+        ).fetchall()
+        if orphan_features:
+            migrated_at = now_iso()
+            for feature in orphan_features:
+                group_name = f"迁移组·{feature['name']}"
+                base_name = group_name
+                suffix = 2
+                while conn.execute(
+                    "SELECT 1 FROM feature_groups WHERE name = ?", (group_name,)
+                ).fetchone():
+                    group_name = f"{base_name}（{suffix}）"
+                    suffix += 1
+                cursor = conn.execute(
+                    "INSERT INTO feature_groups "
+                    "(name, description, category, data_source_id, sql_text, dimensions, "
+                    " target_table, batch_date, schedule_enabled, schedule_type, schedule_time, "
+                    " schedule_weekday, schedule_interval_minutes, next_run_at, last_run_at, "
+                    " last_build_at, last_build_status, owner_id, is_active, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        group_name, feature["description"], feature["category"],
+                        feature["data_source_id"], feature["sql_text"], feature["dimensions"],
+                        feature["target_table"], feature["batch_date"],
+                        feature["schedule_enabled"], feature["schedule_type"],
+                        feature["schedule_time"], feature["schedule_weekday"],
+                        feature["schedule_interval_minutes"], feature["next_run_at"],
+                        feature["last_run_at"], feature["last_build_at"],
+                        feature["last_build_status"], feature["owner_id"],
+                        feature["is_active"], migrated_at, migrated_at,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE feature_definitions SET group_id = ?, updated_at = ? WHERE id = ?",
+                    (int(cursor.lastrowid), migrated_at, feature["id"]),
+                )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_feature_definitions_schedule "
             "ON feature_definitions(schedule_enabled, next_run_at)"

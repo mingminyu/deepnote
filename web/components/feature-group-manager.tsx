@@ -88,6 +88,21 @@ function statusLabel(status: string): { text: string; className: string } {
   return { text: "—", className: "text-slate-400" };
 }
 
+/** 高亮文本中匹配搜索词的部分。 */
+function Highlight({ text, query }: { text: string; query: string }) {
+  const q = query.trim();
+  if (!q) return <>{text}</>;
+  const idx = text.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark className="rounded bg-amber-200 px-0.5 text-inherit">{text.slice(idx, idx + q.length)}</mark>
+      {text.slice(idx + q.length)}
+    </>
+  );
+}
+
 export type FeatureNavigateTarget = "logs" | "backfill";
 
 interface Props {
@@ -147,6 +162,23 @@ export function FeatureGroupManager({ onNavigate }: Props) {
       .then(setCategories)
       .catch(() => setCategories([]));
   }, [reloadKey]);
+
+  // 搜索命中组内特征名时，自动展开该组以展示匹配的特征。
+  React.useEffect(() => {
+    const q = debounced.trim().toLowerCase();
+    if (!q) return;
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      for (const g of rows) {
+        if (g.variables.some((v) => v.name.toLowerCase().includes(q)) && !next.has(g.id)) {
+          next.add(g.id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [rows, debounced]);
 
   const visibleRows = React.useMemo(() => {
     return rows.filter((g) => {
@@ -223,7 +255,7 @@ export function FeatureGroupManager({ onNavigate }: Props) {
           <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
           <Input
             className="pl-8"
-            placeholder="搜索特征组名称或说明"
+            placeholder="搜索特征组名称 / 说明 / 特征名"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
           />
@@ -292,19 +324,20 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                 <TableHead className="whitespace-nowrap">最近运行时间</TableHead>
                 <TableHead className="whitespace-nowrap">最近运行状态</TableHead>
                 <TableHead className="whitespace-nowrap">最近更新时间</TableHead>
+                <TableHead className="whitespace-nowrap">创建人</TableHead>
                 <TableHead className="whitespace-nowrap text-right">操作</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {loading ? (
                 <TableRow>
-                  <TableCell colSpan={11} className="h-32 text-center text-sm text-slate-400">
+                  <TableCell colSpan={12} className="h-32 text-center text-sm text-slate-400">
                     <Loader2 className="mr-1.5 inline h-4 w-4 animate-spin" /> 加载中…
                   </TableCell>
                 </TableRow>
               ) : visibleRows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={11} className="h-32 text-center text-sm text-slate-400">
+                  <TableCell colSpan={12} className="h-32 text-center text-sm text-slate-400">
                     暂无特征组
                   </TableCell>
                 </TableRow>
@@ -333,10 +366,10 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                           </button>
                         </TableCell>
                         <TableCell className="whitespace-nowrap font-mono text-xs text-slate-500">{group.id}</TableCell>
-                        <TableCell>
+                        <TableCell className="whitespace-nowrap">
                           <div className="flex items-center gap-1.5">
                             <Layers3 className="h-4 w-4 shrink-0 text-violet-600" />
-                            <span className="font-medium text-slate-800" title={group.name}>{group.name}</span>
+                            <span className="max-w-[160px] truncate font-medium text-slate-800" title={group.name}>{group.name}</span>
                           </div>
                         </TableCell>
                         <TableCell className="max-w-[220px]">
@@ -346,7 +379,7 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                         </TableCell>
                         <TableCell>
                           {group.category ? (
-                            <Badge variant="outline">{group.category}</Badge>
+                            <Badge variant="outline" className="whitespace-nowrap">{group.category}</Badge>
                           ) : (
                             <span className="text-sm text-slate-400">—</span>
                           )}
@@ -355,11 +388,8 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                           <span className="text-xs text-slate-700">
                             {group.grain === "loan" ? "借据" : "用户"}
                           </span>
-                          <span className="mt-0.5 block font-mono text-[10px] text-slate-400">
-                            {(group.dimensions ?? ["cust_no"]).join(" + ")} + batchdate
-                          </span>
                         </TableCell>
-                        <TableCell>
+                        <TableCell className="whitespace-nowrap">
                           <div className="flex items-center gap-1.5">
                             <input
                               type="checkbox"
@@ -391,6 +421,9 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                             {group.updatedAt ? new Date(group.updatedAt).toLocaleString("zh-CN", { hour12: false }) : "—"}
                           </span>
                         </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <span className="text-xs text-slate-600">{group.ownerName || "—"}</span>
+                        </TableCell>
                         <TableCell>
                           <div className="flex justify-end gap-0.5">
                             {canRunGroup(group) && (
@@ -398,15 +431,6 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                                 <Play className="h-3.5 w-3.5" />
                               </Button>
                             )}
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="h-7 w-7"
-                              title="授权管理"
-                              onClick={() => setPermissionGroup(group)}
-                            >
-                              <ShieldCheck className="h-3.5 w-3.5" />
-                            </Button>
                             {canEditGroup(group) && (
                               <Button
                                 variant="ghost"
@@ -434,6 +458,9 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                                 </Button>
                               </DropdownMenuTrigger>
                               <DropdownMenuContent align="end" className="w-40">
+                                <DropdownMenuItem onSelect={() => setPermissionGroup(group)}>
+                                  <ShieldCheck className="mr-2 h-3.5 w-3.5" /> 授权管理
+                                </DropdownMenuItem>
                                 <DropdownMenuItem onSelect={() => setSqlGroup(group)}>
                                   <Code2 className="mr-2 h-3.5 w-3.5" /> 查看SQL
                                 </DropdownMenuItem>
@@ -464,7 +491,7 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                       </TableRow>
                       {isOpen && (
                         <TableRow className="bg-slate-50/60">
-                          <TableCell colSpan={11} className="px-6 py-3">
+                          <TableCell colSpan={12} className="px-6 py-3">
                             <div className="mb-2 flex items-center gap-2 text-xs font-medium text-slate-500">
                               <CalendarClock className="h-3.5 w-3.5" /> 组内特征（{group.variables.length}）
                             </div>
@@ -485,7 +512,9 @@ export function FeatureGroupManager({ onNavigate }: Props) {
                                   {group.variables.map((variable) => (
                                     <TableRow key={variable.id}>
                                       <TableCell className="whitespace-nowrap font-mono text-xs text-slate-500">{variable.id}</TableCell>
-                                      <TableCell className="font-medium text-slate-700">{variable.name}</TableCell>
+                                      <TableCell className="font-medium text-slate-700">
+                                        <Highlight text={variable.name} query={debounced} />
+                                      </TableCell>
                                       <TableCell>
                                         <Badge variant="secondary" className="font-mono text-[10px]">{variable.dataType || "STRING"}</Badge>
                                       </TableCell>

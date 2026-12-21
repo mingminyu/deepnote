@@ -184,6 +184,22 @@ def _load_feature(conn: sqlite3.Connection, feature_id: int) -> dict[str, Any] |
     return _feature_public(row) if row else None
 
 
+def _require_grouped_feature(conn: sqlite3.Connection, feature_id: int) -> Any:
+    """All features are variables of a group; reject legacy standalone rows."""
+    row = conn.execute(
+        "SELECT * FROM feature_definitions WHERE id = ?", (feature_id,)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="特征不存在")
+    if not row["group_id"]:
+        raise HTTPException(status_code=410, detail="独立特征已停用，请在特征组中管理特征")
+    return row
+
+
+def _feature_write_disabled() -> None:
+    raise HTTPException(status_code=410, detail="特征必须在特征组中创建、编辑和删除")
+
+
 def _validate_sql_identity(value: str, label: str) -> str:
     value = value.strip()
     if not _IDENTIFIER_RE.fullmatch(value):
@@ -317,6 +333,11 @@ def run_feature_build(
         row = conn.execute("SELECT * FROM feature_definitions WHERE id = ?", (feature_id,)).fetchone()
         if row is None:
             return False, {"error": {"message": "特征不存在"}, "status_code": 404}
+        if not row["group_id"]:
+            return False, {
+                "error": {"message": "独立特征已停用，请在特征组中管理特征"},
+                "status_code": 410,
+            }
         data_source = None
         try:
             data_source = load_visible_data_source(conn, user, row["data_source_id"])
@@ -1040,9 +1061,12 @@ def list_feature_groups(
         if search.strip():
             pattern = f"%{search.strip().lower()}%"
             rows = conn.execute(
-                GROUP_SELECT + "WHERE LOWER(g.name) LIKE ? OR LOWER(g.description) LIKE ? "
+                GROUP_SELECT +
+                "WHERE (LOWER(g.name) LIKE ? OR LOWER(g.description) LIKE ? "
+                "OR EXISTS (SELECT 1 FROM feature_definitions fv "
+                "WHERE fv.group_id = g.id AND LOWER(fv.name) LIKE ?)) "
                 "ORDER BY g.name, g.id",
-                (pattern, pattern),
+                (pattern, pattern, pattern),
             ).fetchall()
         else:
             rows = conn.execute(GROUP_SELECT + "ORDER BY g.name, g.id").fetchall()
@@ -1481,7 +1505,8 @@ def list_features(
     user: dict[str, Any] = Depends(require("action:features:view")),
 ) -> list[dict[str, Any]]:
     del user
-    clauses: list[str] = []
+    # 所有特征必须属于特征组；旧库中的独立特征已在 init_db() 中迁移归组。
+    clauses: list[str] = ["f.group_id > 0"]
     params: list[Any] = []
     if search.strip():
         pattern = f"%{search.strip().lower()}%"
@@ -1519,6 +1544,7 @@ def get_feature(
 ) -> dict[str, Any]:
     del user
     with connect() as conn:
+        _require_grouped_feature(conn, feature_id)
         result = _load_feature(conn, feature_id)
     if result is None:
         raise HTTPException(status_code=404, detail="特征不存在")
@@ -1539,37 +1565,10 @@ def create_feature(
     body: FeatureInput,
     user: dict[str, Any] = Depends(require("action:features:create")),
 ) -> dict[str, Any]:
-    name = body.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="特征名称不能为空")
-    value_column = _validate_sql_identity(body.value_column, "值列")
-    if not body.sql_text.strip():
-        raise HTTPException(status_code=400, detail="特征 SQL 不能为空")
-    dims = dimension_columns(body.dimensions)
-    enabled, s_type, s_time, s_weekday, s_interval, next_run = _schedule_values(body)
-    with connect() as conn:
-        load_visible_data_source(conn, user, body.data_source_id) if body.data_source_id else None
-        ts = now_iso()
-        try:
-            cursor = conn.execute(
-                "INSERT INTO feature_definitions "
-                "(name, category, subcategory, data_source_id, value_column, data_type, sql_text, target_table, "
-                " batch_date, dimensions, schedule_enabled, schedule_type, schedule_time, "
-                " schedule_weekday, schedule_interval_minutes, next_run_at, "
-                " description, owner_id, is_active, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    name, body.category.strip(), body.subcategory.strip(),
-                    body.data_source_id, value_column, body.data_type.strip() or "STRING",
-                    body.sql_text.strip(), body.target_table.strip(), body.batch_date.strip(),
-                    ",".join(dims), enabled, s_type, s_time, s_weekday, s_interval, next_run,
-                    body.description.strip(), user["id"], int(body.is_active), ts, ts,
-                ),
-            )
-        except sqlite3.IntegrityError:
-            raise HTTPException(status_code=409, detail=f"特征「{name}」已存在")
-        result = _load_feature(conn, int(cursor.lastrowid))
-    return result  # type: ignore[return-value]
+    """Retired: features are created only as variables of a feature group."""
+    del body, user
+    _feature_write_disabled()
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 @router.put("/features/{feature_id}")
@@ -1578,41 +1577,10 @@ def update_feature(
     body: FeatureInput,
     user: dict[str, Any] = Depends(require("action:features:edit")),
 ) -> dict[str, Any]:
-    name = body.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="特征名称不能为空")
-    value_column = _validate_sql_identity(body.value_column, "值列")
-    if not body.sql_text.strip():
-        raise HTTPException(status_code=400, detail="特征 SQL 不能为空")
-    dims = dimension_columns(body.dimensions)
-    enabled, s_type, s_time, s_weekday, s_interval, next_run = _schedule_values(body)
-    with connect() as conn:
-        current = conn.execute(
-            "SELECT id FROM feature_definitions WHERE id = ?", (feature_id,)
-        ).fetchone()
-        if current is None:
-            raise HTTPException(status_code=404, detail="特征不存在")
-        if body.data_source_id:
-            load_visible_data_source(conn, user, body.data_source_id)
-        try:
-            conn.execute(
-                "UPDATE feature_definitions SET name = ?, category = ?, subcategory = ?, data_source_id = ?, "
-                "value_column = ?, data_type = ?, sql_text = ?, target_table = ?, batch_date = ?, dimensions = ?, "
-                "schedule_enabled = ?, schedule_type = ?, schedule_time = ?, schedule_weekday = ?, "
-                "schedule_interval_minutes = ?, next_run_at = ?, description = ?, is_active = ?, "
-                "updated_at = ? WHERE id = ?",
-                (
-                    name, body.category.strip(), body.subcategory.strip(),
-                    body.data_source_id, value_column, body.data_type.strip() or "STRING",
-                    body.sql_text.strip(), body.target_table.strip(), body.batch_date.strip(),
-                    ",".join(dims), enabled, s_type, s_time, s_weekday, s_interval, next_run,
-                    body.description.strip(), int(body.is_active), now_iso(), feature_id,
-                ),
-            )
-        except sqlite3.IntegrityError:
-            raise HTTPException(status_code=409, detail=f"特征「{name}」已存在")
-        result = _load_feature(conn, feature_id)
-    return result  # type: ignore[return-value]
+    """Retired: edit the owning feature group instead."""
+    del feature_id, body, user
+    _feature_write_disabled()
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 @router.patch("/features/{feature_id}")
@@ -1621,42 +1589,10 @@ def patch_feature(
     body: FeaturePatch,
     user: dict[str, Any] = Depends(require("action:features:edit")),
 ) -> dict[str, Any]:
-    del user
-    updates: dict[str, Any] = {}
-    if body.category is not None:
-        updates["category"] = body.category.strip()
-    if body.subcategory is not None:
-        updates["subcategory"] = body.subcategory.strip()
-    if body.description is not None:
-        updates["description"] = body.description.strip()
-    if body.is_active is not None:
-        updates["is_active"] = int(body.is_active)
-    if body.batch_date is not None:
-        updates["batch_date"] = body.batch_date.strip()
-    if body.schedule_enabled is not None:
-        updates["schedule_enabled"] = int(body.schedule_enabled)
-    with connect() as conn:
-        row = conn.execute(
-            "SELECT schedule_type, schedule_time, schedule_weekday, schedule_interval_minutes, "
-            "schedule_enabled FROM feature_definitions WHERE id = ?", (feature_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="特征不存在")
-        if "schedule_enabled" in updates:
-            enabled = updates["schedule_enabled"]
-            updates["next_run_at"] = (
-                compute_next_run(row["schedule_type"], row["schedule_time"],
-                                 row["schedule_weekday"], row["schedule_interval_minutes"])
-                if enabled else None
-            )
-        if updates:
-            assignments = ", ".join(f"{key} = ?" for key in updates)
-            conn.execute(
-                f"UPDATE feature_definitions SET {assignments}, updated_at = ? WHERE id = ?",
-                (*updates.values(), now_iso(), feature_id),
-            )
-        result = _load_feature(conn, feature_id)
-    return result  # type: ignore[return-value]
+    """Retired: edit the owning feature group instead."""
+    del feature_id, body, user
+    _feature_write_disabled()
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 @router.post("/features/{feature_id}/schedule")
@@ -1665,30 +1601,10 @@ def update_feature_schedule(
     body: FeatureScheduleRequest,
     user: dict[str, Any] = Depends(require("action:features:build")),
 ) -> dict[str, Any]:
-    """Enable/disable or tune a feature's schedule without touching its SQL."""
-    del user
-    with connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM feature_definitions WHERE id = ?", (feature_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="特征不存在")
-        enabled = row["schedule_enabled"] if body.enabled is None else int(body.enabled)
-        s_type = body.schedule_type or row["schedule_type"]
-        if s_type not in ("daily", "weekly", "interval"):
-            raise HTTPException(status_code=400, detail="调度类型无效")
-        s_time = body.schedule_time or row["schedule_time"]
-        s_weekday = body.schedule_weekday if body.schedule_weekday is not None else row["schedule_weekday"]
-        s_interval = body.schedule_interval_minutes if body.schedule_interval_minutes is not None else row["schedule_interval_minutes"]
-        next_run = compute_next_run(s_type, s_time, s_weekday, s_interval) if enabled else None
-        conn.execute(
-            "UPDATE feature_definitions SET schedule_enabled = ?, schedule_type = ?, "
-            "schedule_time = ?, schedule_weekday = ?, schedule_interval_minutes = ?, "
-            "next_run_at = ?, updated_at = ? WHERE id = ?",
-            (enabled, s_type, s_time, s_weekday, s_interval, next_run, now_iso(), feature_id),
-        )
-        result = _load_feature(conn, feature_id)
-    return result  # type: ignore[return-value]
+    """Retired: adjust the owning feature group's schedule instead."""
+    del feature_id, body, user
+    _feature_write_disabled()
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 @router.post("/features/{feature_id}/duplicate", status_code=status.HTTP_201_CREATED)
@@ -1696,34 +1612,10 @@ def duplicate_feature(
     feature_id: int,
     user: dict[str, Any] = Depends(require("action:features:create")),
 ) -> dict[str, Any]:
-    """Copy a feature definition into a new one owned by the current user."""
-    with connect() as conn:
-        row = conn.execute("SELECT * FROM feature_definitions WHERE id = ?", (feature_id,)).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="特征不存在")
-        base = f"{row['name']}（副本）"
-        name = base
-        suffix = 2
-        while conn.execute("SELECT 1 FROM feature_definitions WHERE name = ?", (name,)).fetchone():
-            name = f"{base}{suffix}"
-            suffix += 1
-        ts = now_iso()
-        cursor = conn.execute(
-            "INSERT INTO feature_definitions "
-            "(name, category, subcategory, data_source_id, value_column, sql_text, target_table, batch_date, "
-            " dimensions, description, owner_id, is_active, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                name, row["category"],
-                row["subcategory"] if "subcategory" in row.keys() else "",
-                row["data_source_id"], row["value_column"],
-                row["sql_text"], row["target_table"], row["batch_date"],
-                row["dimensions"] if "dimensions" in row.keys() else "cust_no,dt",
-                row["description"], user["id"], row["is_active"], ts, ts,
-            ),
-        )
-        result = _load_feature(conn, int(cursor.lastrowid))
-    return result  # type: ignore[return-value]
+    """Retired: duplicate the owning feature group instead."""
+    del feature_id, user
+    _feature_write_disabled()
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 @router.delete("/features/{feature_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1731,12 +1623,10 @@ def delete_feature(
     feature_id: int,
     user: dict[str, Any] = Depends(require("action:features:delete")),
 ) -> Response:
-    del user
-    with connect() as conn:
-        cursor = conn.execute("DELETE FROM feature_definitions WHERE id = ?", (feature_id,))
-        if cursor.rowcount == 0:
-            raise HTTPException(status_code=404, detail="特征不存在")
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    """Retired: delete the owning feature group instead."""
+    del feature_id, user
+    _feature_write_disabled()
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 @router.get("/features/{feature_id}/builds")
@@ -1746,6 +1636,7 @@ def list_feature_builds(
 ) -> list[dict[str, Any]]:
     del user
     with connect() as conn:
+        _require_grouped_feature(conn, feature_id)
         rows = conn.execute(
             "SELECT b.*, u.name AS builder_name FROM feature_builds b "
             "LEFT JOIN users u ON u.id = b.built_by WHERE b.feature_id = ? "

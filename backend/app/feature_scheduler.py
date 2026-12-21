@@ -1,15 +1,16 @@
-"""Background scheduler for feature builds.
+"""Background scheduler for feature group builds.
 
 A single daemon thread wakes up periodically, claims every scheduled feature
-whose ``next_run_at`` is due, advances its next run to avoid double execution,
-and triggers a build on behalf of the feature owner. The thread is started and
-stopped by the FastAPI lifespan in ``main.py``.
+group whose ``next_run_at`` is due, advances its next run to avoid double
+execution, and triggers a build on behalf of the group owner. All features are
+variables of a feature group, so there is no standalone-feature scheduling path.
+The thread is started and stopped by the FastAPI lifespan in ``main.py``.
 """
 
 from __future__ import annotations
 
 import threading
-from datetime import date, datetime
+from datetime import date
 from typing import Any
 
 from .api import USER_SELECT, public_user
@@ -20,8 +21,8 @@ _stop = threading.Event()
 _thread: threading.Thread | None = None
 
 
-def _system_user_for_feature(conn, owner_id: int) -> dict[str, Any] | None:
-    """Build a user context for scheduled builds (feature owner or an admin)."""
+def _system_user_for_group(conn, owner_id: int) -> dict[str, Any] | None:
+    """Build a user context for scheduled builds (group owner or an admin)."""
     row = conn.execute(USER_SELECT + "WHERE u.id = ?", (owner_id,)).fetchone()
     if row is not None and row["is_active"]:
         return public_user(row)
@@ -29,49 +30,6 @@ def _system_user_for_feature(conn, owner_id: int) -> dict[str, Any] | None:
         USER_SELECT + "WHERE r.code = 'admin' AND u.is_active = 1 ORDER BY u.id LIMIT 1"
     ).fetchone()
     return public_user(admin) if admin is not None else None
-
-
-def _tick() -> None:
-    # Imported lazily so the router/API helpers are fully initialised first.
-    from .feature_api import compute_next_run, run_feature_build
-
-    with connect() as conn:
-        due = conn.execute(
-            "SELECT * FROM feature_definitions "
-            "WHERE schedule_enabled = 1 AND is_active = 1 AND group_id = 0 "
-            "AND next_run_at IS NOT NULL AND next_run_at <= ? "
-            "ORDER BY next_run_at LIMIT 50",
-            (now_iso(),),
-        ).fetchall()
-    if not due:
-        _tick_groups()
-        return
-
-    for row in due:
-        # Claim atomically: only the updater whose old next_run_at still matches
-        # wins, so a restart or a slow previous run cannot build twice.
-        with connect() as conn:
-            claimed = conn.execute(
-                "UPDATE feature_definitions SET next_run_at = ?, updated_at = ? "
-                "WHERE id = ? AND next_run_at = ?",
-                (
-                    compute_next_run(row["schedule_type"], row["schedule_time"],
-                                     row["schedule_weekday"], row["schedule_interval_minutes"]),
-                    now_iso(), row["id"], row["next_run_at"],
-                ),
-            )
-            if claimed.rowcount == 0:
-                continue
-            user = _system_user_for_feature(conn, row["owner_id"])
-        if user is None:
-            continue
-        # Scheduled builds use today's date as the batch partition.
-        try:
-            run_feature_build(row["id"], date.today().isoformat(), user, trigger="schedule")
-        except Exception:
-            # Never let one bad feature kill the scheduler loop.
-            continue
-    _tick_groups()
 
 
 def _tick_groups() -> None:
@@ -100,7 +58,7 @@ def _tick_groups() -> None:
             )
             if claimed.rowcount == 0:
                 continue
-            user = _system_user_for_feature(conn, row["owner_id"])
+            user = _system_user_for_group(conn, row["owner_id"])
         if user is None:
             continue
         try:
@@ -117,7 +75,7 @@ def _tick_groups() -> None:
 def _loop() -> None:
     while not _stop.wait(_tick_seconds):
         try:
-            _tick()
+            _tick_groups()
         except Exception:
             continue
 

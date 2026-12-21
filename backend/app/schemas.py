@@ -380,6 +380,55 @@ class DescribeTableRequest(BaseModel):
     table_name: str = Field(min_length=1, max_length=128)
 
 
+class DatasetColumn(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    type: str = Field(default="STRING", max_length=64)
+    comment: str = Field(default="", max_length=256)
+
+
+class DatasetCreate(BaseModel):
+    """Create a dataset from any of the three supported sources."""
+
+    name: str = Field(min_length=1, max_length=128)
+    description: str = Field(default="", max_length=500)
+    source_type: str = Field(default="table", max_length=16)  # upload | table | feature
+    data_source_id: int = 0
+    database_name: str = Field(default="", max_length=128)
+    table_name: str = Field(default="", max_length=128)
+    columns: list[DatasetColumn] = Field(default_factory=list)
+    row_count: int = 0
+    sql_text: str = Field(default="", max_length=20000)
+    feature_ids: list[int] = Field(default_factory=list)
+    batch_date: str = Field(default="", max_length=64)
+    batch_date_end: str = Field(default="", max_length=64)  # feature: inclusive range end
+    grain: str = Field(default="user", max_length=16)  # feature: user | loan
+    file_name: str = Field(default="", max_length=256)
+    rows: list[list[str]] = Field(default_factory=list)  # upload: parsed data rows
+    execute: bool = True  # whether to actually run the generated DDL against the warehouse
+
+
+class DatasetUploadParseRequest(BaseModel):
+    """Parse a CSV/TSV text payload or a base64-encoded Excel workbook."""
+
+    file_name: str = Field(default="", max_length=256)
+    content: str = Field(default="", max_length=8_000_000)
+    excel_base64: str = Field(default="", max_length=12_000_000)
+    delimiter: str = Field(default="", max_length=4)
+    max_rows: int = 5000
+
+
+class DatasetFeatureBuildRequest(BaseModel):
+    """Generate the wide-table DDL for a set of selected features."""
+
+    data_source_id: int = 0
+    database_name: str = Field(default="", max_length=128)
+    table_name: str = Field(min_length=1, max_length=128)
+    feature_ids: list[int] = Field(default_factory=list)
+    batch_date: str = Field(default="", max_length=64)
+    batch_date_end: str = Field(default="", max_length=64)
+    grain: str = Field(default="user", max_length=16)
+
+
 class ShowPartitionsRequest(BaseModel):
     data_source_id: int
     database_name: str = Field(default="", max_length=128)
