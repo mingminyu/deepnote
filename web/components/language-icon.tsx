@@ -23,6 +23,32 @@ export function PythonIcon({ className }: { className?: string }) {
   );
 }
 
+/** Markdown 官方 M↓ 标志，紫色用于与 Python / SQL 区分。 */
+export function MarkdownIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={`size-4 shrink-0 ${className ?? ""}`}
+      role="img"
+      aria-label="Markdown"
+    >
+      <rect x="1.5" y="4.5" width="21" height="15" rx="2.5" fill="none" stroke="#8b5cf6" strokeWidth="1.7" />
+      <path
+        d="M5 15.5V8.5h2.5l2.5 3.4 2.5-3.4H15v7h-2v-4l-2.5 3.2L8 11.5v4H5z"
+        fill="#8b5cf6"
+      />
+      <path
+        d="M18.2 8.5v5.4m0 0-1.6-1.6m1.6 1.6 1.6-1.6"
+        fill="none"
+        stroke="#8b5cf6"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function LanguageIcon({
   language,
   className,
@@ -31,5 +57,6 @@ export function LanguageIcon({
   className?: string;
 }) {
   if (language === "python") return <PythonIcon className={className} />;
+  if (language === "markdown") return <MarkdownIcon className={className} />;
   return <Database className={`size-4 shrink-0 text-sky-500 ${className ?? ""}`} />;
 }

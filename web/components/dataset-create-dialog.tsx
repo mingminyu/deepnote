@@ -398,10 +398,12 @@ export function DatasetCreateDialog({ open, onOpenChange, dataSources, onCreated
     <Dialog open={open} onOpenChange={(v) => (v ? onOpenChange(true) : handleClose())}>
       <DialogContent
         className={cn(
-          "max-h-[88vh] overflow-y-auto",
+          "overflow-hidden p-6",
           tab === "feature" ? "max-w-5xl" : "max-w-3xl"
         )}
       >
+        {/* 滚动放在内层，避免原生滚动条的方角与弹窗圆角叠加 */}
+        <div className="flex max-h-[calc(88vh-3rem)] flex-col gap-4 overflow-y-auto pr-2">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Database className="h-5 w-5 text-violet-600" /> 新建数据集
@@ -816,6 +818,7 @@ export function DatasetCreateDialog({ open, onOpenChange, dataSources, onCreated
             创建数据集
           </Button>
         </DialogFooter>
+        </div>
       </DialogContent>
     </Dialog>
   );

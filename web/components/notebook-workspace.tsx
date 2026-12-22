@@ -4,6 +4,7 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import {
   ArchiveRestore,
+  BookOpen,
   ChartNoAxesCombined,
   ChevronRight,
   History,
@@ -57,6 +58,7 @@ import { NotebookSidebar } from "@/components/notebook-sidebar";
 import { NotebookTabs, type OpenTab } from "@/components/notebook-tabs";
 import { useConfirm } from "@/components/confirm-dialog";
 import { DataSourceIcon } from "@/components/data-source-icon";
+import { ZensicalSyntaxDialog } from "@/components/zensical-syntax-dialog";
 
 const DEFAULT_TREE: TreePayload = { dirs: [], notebooks: [] };
 
@@ -117,6 +119,11 @@ export default function NotebookWorkspace() {
   const [queuedIds, setQueuedIds] = React.useState<string[]>([]);
   const [versionsOpen, setVersionsOpen] = React.useState(false);
   const [versions, setVersions] = React.useState<NotebookVersion[]>([]);
+  const [syntaxOpen, setSyntaxOpen] = React.useState(false);
+  const [markdownPreviewTarget, setMarkdownPreviewTarget] = React.useState<{
+    id: string;
+    token: number;
+  } | null>(null);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [settingsBusy, setSettingsBusy] = React.useState(false);
   const [settingsDraft, setSettingsDraft] = React.useState<{
@@ -616,11 +623,13 @@ export default function NotebookWorkspace() {
     }));
   }
 
-  /** AI 代码写入目标：最近聚焦的单元，否则第一个单元。 */
+  /** AI 代码写入目标：最近聚焦的代码单元，否则第一个 Python / SQL 单元（跳过 Markdown）。 */
   function aiTargetCell(): NotebookCell | undefined {
     if (!notebook || notebook.cells.length === 0) return undefined;
     return (
-      notebook.cells.find((cell) => cell.id === focusedCellId) ?? notebook.cells[0]
+      notebook.cells.find(
+        (cell) => cell.id === focusedCellId && cell.language !== "markdown"
+      ) ?? notebook.cells.find((cell) => cell.language !== "markdown")
     );
   }
 
@@ -679,6 +688,28 @@ export default function NotebookWorkspace() {
       cells.splice(index, 0, notebooksApi.newCell("python"));
       return { ...current, cells };
     });
+  }
+
+  /** 标题栏语法速查「插入」：写入最近聚焦的 Markdown 单元，没有则新建并立即渲染预览。 */
+  function insertSyntaxSnippet(snippet: string) {
+    const current = notebookRef.current;
+    if (!current || notebookReadOnly) return;
+    const withSnippet = (source: string) =>
+      source.trim() ? `${source}\n\n${snippet}` : snippet;
+    const target =
+      current.cells.find(
+        (cell) => cell.id === focusedCellId && cell.language === "markdown"
+      ) ?? current.cells.find((cell) => cell.language === "markdown");
+    if (target) {
+      patchCell(target.id, { source: withSnippet(target.source) });
+      setMarkdownPreviewTarget({ id: target.id, token: Date.now() });
+    } else {
+      const cell = notebooksApi.newCell("markdown");
+      cell.source = snippet;
+      mutate((prev) => ({ ...prev, cells: [...prev.cells, cell] }));
+      setMarkdownPreviewTarget({ id: cell.id, token: Date.now() });
+    }
+    setSyntaxOpen(false);
   }
 
   function removeCell(index: number) {
@@ -784,7 +815,7 @@ export default function NotebookWorkspace() {
   async function executeCell(cellId: string) {
     const current = notebookRef.current;
     const cell = current?.cells.find((item) => item.id === cellId);
-    if (!current || !cell) return;
+    if (!current || !cell || cell.language === "markdown") return;
     if (!cell.source.trim()) {
       toast.error("单元内容为空，请先输入代码");
       return;
@@ -1204,6 +1235,15 @@ export default function NotebookWorkspace() {
                 更新时间: {formatUpdatedAt(notebook.updatedAt)}
               </span>
               <div className="ml-auto flex items-center gap-0.5">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 gap-1 px-2 text-xs text-slate-500 hover:text-slate-700"
+                  title="Zensical Markdown 语法速查"
+                  onClick={() => setSyntaxOpen(true)}
+                >
+                  <BookOpen className="h-4 w-4" /> 语法
+                </Button>
                 {notebook.isOwner !== false && (
                   <Button
                     variant="ghost"
@@ -1291,6 +1331,11 @@ export default function NotebookWorkspace() {
                       currentUser={user?.name || user?.username || "我"}
                       locked={notebookReadOnly}
                       readOnlyReason={readOnlyReason}
+                      previewToken={
+                        markdownPreviewTarget?.id === cell.id
+                          ? markdownPreviewTarget.token
+                          : 0
+                      }
                       onChange={(patch) => patchCell(cell.id, patch)}
                       onInsert={insertCell}
                       onDelete={removeCell}
@@ -1330,6 +1375,12 @@ export default function NotebookWorkspace() {
           </div>
         )}
       </div>
+
+      <ZensicalSyntaxDialog
+        open={syntaxOpen}
+        onOpenChange={setSyntaxOpen}
+        onInsert={notebookReadOnly ? undefined : insertSyntaxSnippet}
+      />
 
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
         <DialogContent className="max-w-md">

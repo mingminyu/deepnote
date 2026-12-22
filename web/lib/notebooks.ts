@@ -49,7 +49,7 @@ export interface CellComment {
   createdAt: string;
 }
 
-export type CellLanguage = "python" | "sql";
+export type CellLanguage = "python" | "sql" | "markdown";
 
 export interface CellOutput {
   output_type: "stream" | "error" | "execute_result";
@@ -87,8 +87,28 @@ export interface NotebookCell {
   executionCount: number | null;
   sqlResult?: SqlResult | null;
   comments: CellComment[];
+  /** Python 单元高亮行号（点击行号切换，与 Zensical hl_lines 同款样式）。 */
+  highlightLines?: number[];
   startedAt?: string;
   durationMs?: number;
+}
+
+/** 兼容旧版 lineAnnotations 数据，统一取出高亮行号。 */
+export function getHighlightLines(cell: NotebookCell): number[] {
+  const legacy = (
+    cell as NotebookCell & {
+      lineAnnotations?: Array<{ line?: number } | number>;
+    }
+  ).lineAnnotations;
+  const raw = cell.highlightLines ?? legacy;
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .map((item) => (typeof item === "number" ? item : item?.line))
+        .filter((line): line is number => typeof line === "number" && line > 0)
+    )
+  ).sort((a, b) => a - b);
 }
 
 /** 笔记内容宽度档位。 */
@@ -222,6 +242,7 @@ export function newCell(language: CellLanguage = "python"): NotebookCell {
     executionCount: null,
     sqlResult: null,
     comments: [],
+    highlightLines: [],
   };
 }
 

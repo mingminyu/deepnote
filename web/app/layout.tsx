@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import "@/styles/zensical-markdown.css";
 import { SessionProvider } from "@/lib/auth";
 import { Toaster } from "@/components/ui/sonner";
 
@@ -13,6 +14,9 @@ export default function RootLayout({
 }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="zh-CN" suppressHydrationWarning>
+      <head>
+        <link rel="stylesheet" href="/katex/katex.min.css" />
+      </head>
       <body>
         <SessionProvider>{children}</SessionProvider>
         <Toaster />

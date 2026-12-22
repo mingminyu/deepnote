@@ -9,7 +9,9 @@ import {
   CircleX,
   Copy,
   Eraser,
+  Eye,
   GripVertical,
+  Highlighter,
   Hourglass,
   MessageSquare,
   MoreHorizontal,
@@ -36,15 +38,17 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type {
-  CellComment,
-  CellLanguage,
-  NotebookCell,
-  SqlResult,
+import {
+  getHighlightLines,
+  type CellComment,
+  type CellLanguage,
+  type NotebookCell,
+  type SqlResult,
 } from "@/lib/notebooks";
 import type { DataSourceOption } from "@/lib/data-sources";
 import { LanguageIcon } from "@/components/language-icon";
 import { SqlResultTable } from "@/components/sql-result-table";
+import { ZensicalMarkdown } from "@/components/zensical-markdown";
 
 const NotebookCodeEditor = dynamic(() => import("./notebook-code-editor"), {
   ssr: false,
@@ -67,6 +71,8 @@ interface CellProps {
   locked?: boolean;
   /** 只读原因，仅用于 Monaco 的只读提示，不在每个单元重复展示徽标。 */
   readOnlyReason?: string;
+  /** 从标题栏「语法」弹窗插入示例后，通知目标 Markdown 单元切到预览。 */
+  previewToken?: number;
   onChange: (patch: Partial<NotebookCell>) => void;
   onInsert: (index: number) => void;
   onDelete: (index: number) => void;
@@ -355,6 +361,7 @@ export function NotebookCell({
   currentUser,
   locked = false,
   readOnlyReason = "项目已归档",
+  previewToken = 0,
   onChange,
   onInsert,
   onDelete,
@@ -373,8 +380,17 @@ export function NotebookCell({
   const [moreOpen, setMoreOpen] = React.useState(false);
   const [dragOver, setDragOver] = React.useState(false);
   const [dragging, setDragging] = React.useState(false);
+  const [markdownMode, setMarkdownMode] = React.useState<"edit" | "preview">(
+    cell.source.trim() ? "preview" : "edit"
+  );
+  const [highlightMode, setHighlightMode] = React.useState(false);
   const panelRef = React.useRef<HTMLDivElement | null>(null);
   const commentBtnRef = React.useRef<HTMLButtonElement | null>(null);
+
+  React.useEffect(() => {
+    if (!previewToken) return;
+    setMarkdownMode("preview");
+  }, [previewToken]);
 
   React.useEffect(() => {
     if (!commentsOpen) return;
@@ -410,8 +426,19 @@ export function NotebookCell({
     onReorder(from, index);
   }
 
-  // 最近一次运行状态：有执行计数即已运行过，再按语言判断成功 / 失败。
-  const hasRun = cell.executionCount != null;
+  const highlightLines = getHighlightLines(cell);
+
+  /** 点击行号：切换该行高亮（与 Zensical 代码块 hl_lines 同款效果）。 */
+  function handleLineNumberClick(line: number) {
+    if (locked) return;
+    const next = highlightLines.includes(line)
+      ? highlightLines.filter((item) => item !== line)
+      : [...highlightLines, line].sort((a, b) => a - b);
+    onChange({ highlightLines: next });
+  }
+
+  // 最近一次运行状态：有执行计数即已运行过，再按语言判断成功 / 失败。Markdown 单元不执行。
+  const hasRun = cell.language !== "markdown" && cell.executionCount != null;
   const runOk =
     hasRun &&
     (cell.language === "sql"
@@ -428,7 +455,8 @@ export function NotebookCell({
         if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
           event.preventDefault();
           event.stopPropagation();
-          onRun();
+          if (cell.language === "markdown") setMarkdownMode("preview");
+          else onRun();
         }
       }}
     >
@@ -494,10 +522,18 @@ export function NotebookCell({
                 ? "停止运行"
                 : queued
                   ? "排队等待中"
-                  : "运行单元 (⌘/Ctrl+Enter)"
+                  : cell.language === "markdown"
+                    ? "运行并渲染预览 (⌘/Ctrl+Enter)"
+                    : "运行单元 (⌘/Ctrl+Enter)"
             }
             disabled={queued}
-            onClick={running ? onStop : onRun}
+            onClick={
+              running
+                ? onStop
+                : cell.language === "markdown"
+                  ? () => setMarkdownMode("preview")
+                  : onRun
+            }
           >
             {running ? (
               <Square className="h-3.5 w-3.5" fill="currentColor" />
@@ -590,16 +626,67 @@ export function NotebookCell({
             <Select
               value={cell.language}
               disabled={locked}
-              onValueChange={(value) => onChange({ language: value as CellLanguage })}
+              onValueChange={(value) => {
+                const language = value as CellLanguage;
+                onChange({ language });
+                if (language === "markdown") {
+                  setMarkdownMode(cell.source.trim() ? "preview" : "edit");
+                }
+              }}
             >
-              <SelectTrigger className="h-7 w-[88px] border-slate-200 text-xs">
+              <SelectTrigger className="h-7 w-[118px] shrink-0 border-slate-200 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="python">Python</SelectItem>
                 <SelectItem value="sql">SQL</SelectItem>
+                <SelectItem value="markdown">Markdown</SelectItem>
               </SelectContent>
             </Select>
+            {cell.language === "python" && (
+              <Button
+                variant="ghost"
+                size="icon"
+                className={`h-7 w-7 shrink-0 ${
+                  highlightMode
+                    ? "bg-amber-50 text-amber-700 hover:bg-amber-100"
+                    : "text-slate-500 hover:bg-slate-100"
+                }`}
+                aria-label="切换行高亮编辑模式"
+                onClick={() => setHighlightMode((value) => !value)}
+              >
+                <Highlighter className="size-3.5" />
+              </Button>
+            )}
+            {cell.language === "markdown" && (
+              <div className="flex shrink-0 items-center gap-1">
+                <div className="flex h-7 items-center rounded-md border border-slate-200 bg-slate-50 p-0.5">
+                  <button
+                    type="button"
+                    disabled={locked}
+                    className={`flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] transition-colors ${
+                      markdownMode === "edit"
+                        ? "bg-white font-medium text-emerald-700 shadow-sm"
+                        : "text-slate-500 hover:text-slate-700"
+                    }`}
+                    onClick={() => setMarkdownMode("edit")}
+                  >
+                    <Pencil className="size-3" /> 编辑
+                  </button>
+                  <button
+                    type="button"
+                    className={`flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-[11px] transition-colors ${
+                      markdownMode === "preview"
+                        ? "bg-white font-medium text-emerald-700 shadow-sm"
+                        : "text-slate-500 hover:text-slate-700"
+                    }`}
+                    onClick={() => setMarkdownMode("preview")}
+                  >
+                    <Eye className="size-3" /> 预览
+                  </button>
+                </div>
+              </div>
+            )}
             {cell.language === "sql" && (
               <Select
                 value={cell.dataSourceId ? String(cell.dataSourceId) : "0"}
@@ -640,25 +727,46 @@ export function NotebookCell({
             )}
           </div>
 
-          <div
-            className="cursor-text border-t border-slate-100 px-1 py-1"
-            onClick={() => {
-              if (!locked) setEditing(true);
-            }}
-          >
-            <NotebookCodeEditor
-              value={cell.source}
-              language={cell.language}
-              editable={editing && !locked}
-              fontSize={fontSize}
-              readOnlyMessage={`${readOnlyReason}，无法编辑`}
-              onChange={(value) => onChange({ source: value })}
-              onFocus={() => {
-                if (!locked) setEditing(true);
-                onFocus();
+          {cell.language === "markdown" && markdownMode === "preview" ? (
+            <div
+              className="border-t border-slate-100 px-4 py-3"
+              style={{ "--zm-font-size": `${fontSize}px` } as React.CSSProperties}
+              onDoubleClick={() => {
+                if (!locked) setMarkdownMode("edit");
               }}
-            />
-          </div>
+              title={locked ? undefined : "双击切换到编辑模式"}
+            >
+              <ZensicalMarkdown
+                source={cell.source}
+                onSourceChange={
+                  locked ? undefined : (next) => onChange({ source: next })
+                }
+              />
+            </div>
+          ) : (
+            <div
+              className="cursor-text border-t border-slate-100 px-1 py-1"
+              onClick={() => {
+                if (!locked) setEditing(true);
+              }}
+            >
+              <NotebookCodeEditor
+                value={cell.source}
+                language={cell.language}
+                editable={editing && !locked}
+                fontSize={fontSize}
+                highlightMode={cell.language === "python" && highlightMode}
+                highlightLines={highlightLines}
+                onLineNumberClick={handleLineNumberClick}
+                readOnlyMessage={`${readOnlyReason}，无法编辑`}
+                onChange={(value) => onChange({ source: value })}
+                onFocus={() => {
+                  if (!locked) setEditing(true);
+                  onFocus();
+                }}
+              />
+            </div>
+          )}
 
           {/* 运行状态：绿勾（失败为红叉）骑在代码区与输出区之间的分割线上，不带数字 */}
           {hasRun && (

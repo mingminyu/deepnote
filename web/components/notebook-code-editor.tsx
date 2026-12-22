@@ -1,7 +1,7 @@
 "use client";
 
 import Editor, { loader, type Monaco } from "@monaco-editor/react";
-import type * as React from "react";
+import * as React from "react";
 import type * as monacoNs from "monaco-editor";
 
 import type { CellLanguage } from "@/lib/notebooks";
@@ -12,6 +12,7 @@ loader.config({ paths: { vs: "/monaco/vs" } });
 const MONACO_LANGUAGE: Record<CellLanguage, string> = {
   python: "python",
   sql: "sql",
+  markdown: "markdown",
 };
 
 // --------------------------------------------------------------------------- //
@@ -59,7 +60,7 @@ const SQL_SNIPPETS: Array<{ label: string; body: string; detail: string }> = [
   },
   {
     label: "INSERT INTO … VALUES …",
-    body: "INSERT INTO ${1:table} (${2:columns})\nVALUES (${3:values});",
+    body: "INSERT INTO ${1:table} (${2:column})\nVALUES (${3:value});",
     detail: "插入数据（模板）",
   },
   {
@@ -130,6 +131,9 @@ export default function NotebookCodeEditor({
   language,
   editable,
   fontSize,
+  highlightMode = false,
+  highlightLines = [],
+  onLineNumberClick,
   onChange,
   onFocus,
   onKeyDown,
@@ -139,6 +143,10 @@ export default function NotebookCodeEditor({
   language: CellLanguage;
   editable: boolean;
   fontSize: number;
+  /** 行高亮编辑模式：开启后点击行号可新增 / 取消高亮；关闭时高亮仍显示但不影响编辑与运行。 */
+  highlightMode?: boolean;
+  highlightLines?: number[];
+  onLineNumberClick?: (line: number) => void;
   onChange: (value: string) => void;
   onFocus?: () => void;
   onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
@@ -149,17 +157,69 @@ export default function NotebookCodeEditor({
   const lineCount = Math.max(value.split("\n").length, 1);
   const height = lineCount * lineHeight + 12;
 
+  const editorRef = React.useRef<monacoNs.editor.IStandaloneCodeEditor | null>(null);
+  const mouseDisposableRef = React.useRef<monacoNs.IDisposable | null>(null);
+  const highlightModeRef = React.useRef(highlightMode);
+  const onLineNumberClickRef = React.useRef(onLineNumberClick);
+  const [, setEditorReady] = React.useState(false);
+  highlightModeRef.current = highlightMode;
+  onLineNumberClickRef.current = onLineNumberClick;
+
+  React.useEffect(() => () => mouseDisposableRef.current?.dispose(), []);
+
+  // 高亮层铺满整行（含行号列），与 Zensical 代码块 hl_lines 一致；
+  // Monaco 的 isWholeLine 装饰只覆盖内容区，无法覆盖行号列，故用底层背景层实现。
+  // 高亮与「行高亮编辑模式」解耦：无论模式开关状态，已有高亮始终显示，且不参与代码执行。
+  const visibleHighlightLines = highlightLines.filter(
+    (line) => line >= 1 && line <= lineCount
+  );
+  const highlightVisible = highlightMode || visibleHighlightLines.length > 0;
+  const wrapperClass = [
+    "relative z-[1]",
+    highlightVisible ? "nb-highlight-mode" : "",
+    highlightMode ? "nb-highlight-interactive" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <div onKeyDown={onKeyDown}>
-      <Editor
+    <div className="relative" onKeyDown={onKeyDown}>
+      {visibleHighlightLines.length > 0 && (
+        <div className="nb-highlight-overlay" aria-hidden="true">
+          {visibleHighlightLines.map((line) => (
+            <div
+              key={line}
+              className="nb-highlight-row"
+              style={{ top: 4 + (line - 1) * lineHeight, height: lineHeight }}
+            />
+          ))}
+        </div>
+      )}
+      <div className={wrapperClass}>
+        <Editor
         height={height}
         theme="vs"
         language={MONACO_LANGUAGE[language]}
         value={value}
         onChange={(next) => onChange(next ?? "")}
         onMount={(editor, monaco) => {
+          editorRef.current = editor;
+          setEditorReady(true);
           registerSqlCompletions(monaco);
           editor.onDidFocusEditorText(() => onFocus?.());
+          mouseDisposableRef.current?.dispose();
+          mouseDisposableRef.current = editor.onMouseDown((event) => {
+            if (!highlightModeRef.current) return;
+            if (event.target.type !== monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS)
+              return;
+            const line = event.target.position?.lineNumber;
+            if (!line) return;
+            event.event.preventDefault();
+            event.event.stopPropagation();
+            // Monaco 点击行号会顺带选中该行文本，清除选区以保持高亮视图干净
+            editor.setSelection(new monaco.Selection(line, 1, line, 1));
+            onLineNumberClickRef.current?.(line);
+          });
         }}
         loading={null}
         options={{
@@ -176,11 +236,14 @@ export default function NotebookCodeEditor({
           foldingHighlight: editable,
           showFoldingControls: "mouseover",
           glyphMargin: false,
-          renderLineHighlight: editable ? "line" : "none",
+          renderLineHighlight: highlightVisible || !editable ? "none" : "line",
           scrollBeyondLastLine: false,
           overviewRulerLanes: 0,
           hideCursorInOverviewRuler: true,
           wordWrap: "on",
+          // Markdown（Zensical）以 4 空格缩进表达嵌套结构，关闭自动缩进避免逐行累加缩进
+          autoIndent: language === "markdown" ? "none" : "advanced",
+          detectIndentation: language !== "markdown",
           scrollbar: {
             verticalScrollbarSize: 8,
             horizontalScrollbarSize: 8,
@@ -199,7 +262,8 @@ export default function NotebookCodeEditor({
           placeholder: "空单元 – 点击编辑",
           lineDecorationsWidth: 6,
         }}
-      />
+        />
+      </div>
     </div>
   );
 }
