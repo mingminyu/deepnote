@@ -1050,8 +1050,10 @@ from .notebook_api import router as analysis_router  # noqa: E402
 from .dictionary_api import router as dictionary_router  # noqa: E402
 from .feature_api import router as feature_router  # noqa: E402
 from .dataset_api import router as dataset_router  # noqa: E402
+from .ai_api import router as ai_router  # noqa: E402
 
 router.include_router(analysis_router)
 router.include_router(dictionary_router)
 router.include_router(feature_router)
 router.include_router(dataset_router)
+router.include_router(ai_router)

@@ -75,6 +75,8 @@ interface CellProps {
   onRun: () => void;
   onStop: () => void;
   onAi: () => void;
+  /** 单元代码区获得焦点时通知工作区，用于确定 AI 代码写入目标。 */
+  onFocus: () => void;
   onAddComment: (content: string) => void;
   onUpdateComment: (commentId: string, content: string) => void;
   onDeleteComment: (commentId: string) => void;
@@ -361,6 +363,7 @@ export function NotebookCell({
   onRun,
   onStop,
   onAi,
+  onFocus,
   onAddComment,
   onUpdateComment,
   onDeleteComment,
@@ -652,6 +655,7 @@ export function NotebookCell({
               onChange={(value) => onChange({ source: value })}
               onFocus={() => {
                 if (!locked) setEditing(true);
+                onFocus();
               }}
             />
           </div>

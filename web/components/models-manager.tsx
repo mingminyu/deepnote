@@ -44,11 +44,14 @@ import {
 import {
   MODEL_PROVIDERS_STORAGE_KEY,
   loadModelProviders,
+  type ConfiguredModel,
   type ModelEntry,
   type ModelProvider,
   type ProviderKind,
   type ProviderStatus,
 } from "@/lib/model-providers";
+import { discoverModels } from "@/lib/ai";
+import { errMsg } from "@/lib/notebooks";
 import { cn } from "@/lib/utils";
 
 // 内置目录：参考图中的 OpenAI / Anthropic / Kimi / amazon-bedrock 等。
@@ -324,9 +327,11 @@ function ModelCard({
 function ModelsSection({
   models,
   onChange,
+  onDiscover,
 }: {
   models: ModelEntry[];
   onChange: (models: ModelEntry[]) => void;
+  onDiscover: () => Promise<{ id: string; name: string }[]>;
 }) {
   const [open, setOpen] = React.useState(true);
   const [fetching, setFetching] = React.useState(false);
@@ -338,10 +343,36 @@ function ModelsSection({
 
   async function fetchModels() {
     setFetching(true);
-    // 该界面为配置演示，暂无真实模型发现服务：给出明确反馈，不伪造数据。
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    setFetching(false);
-    toast.info("未检测到可用的模型发现服务，请点击「添加模型」手动填写模型 ID。");
+    try {
+      const found = await onDiscover();
+      if (!found.length) {
+        toast.info("上游未返回模型，请确认 API 地址与密钥后重试，或点击「添加模型」手动填写。");
+        return;
+      }
+      // 按模型 ID 去重：已存在的保留其显示名，新增的补齐默认字段。
+      const existing = new Set(models.map((m) => m.modelId.trim()).filter(Boolean));
+      const added = found.filter((m) => m.id && !existing.has(m.id));
+      onChange([
+        ...models,
+        ...added.map(
+          (m): ModelEntry => ({
+            ...newModel(),
+            modelId: m.id,
+            displayName: m.name || m.id,
+          })
+        ),
+      ]);
+      toast.success(
+        added.length
+          ? `获取到 ${found.length} 个模型，新增 ${added.length} 个。`
+          : `获取到 ${found.length} 个模型，均已在列表中。`
+      );
+      setOpen(true);
+    } catch (error) {
+      toast.error(`获取模型列表失败：${errMsg(error)}`);
+    } finally {
+      setFetching(false);
+    }
   }
 
   return (
@@ -444,6 +475,25 @@ function AddProviderDialog({
   }, [open, provider]);
 
   const envName = ENV_HINTS[builtinKey] ?? "API_KEY";
+
+  // 用当前弹窗里填写的连接参数构造发现请求。
+  async function handleDiscover(): Promise<{ id: string; name: string }[]> {
+    if (!apiBaseUrl.trim()) {
+      throw new Error("请先填写 API 地址");
+    }
+    const model: ConfiguredModel = {
+      id: providerId || builtinKey,
+      label: displayName || providerId || builtinKey,
+      modelId: models[0]?.modelId ?? "",
+      providerName: displayName || providerId || builtinKey,
+      apiKey: apiKey.trim(),
+      apiBaseUrl: apiBaseUrl.trim(),
+      protocol: tab === "custom" ? protocol : "openai-chat",
+      providerKind: tab,
+      providerKey: tab === "builtin" ? builtinKey : "",
+    };
+    return discoverModels(model);
+  }
 
   function submit() {
     if (tab === "custom") {
@@ -550,7 +600,7 @@ function AddProviderDialog({
 
             <Separator />
 
-            <ModelsSection models={models} onChange={setModels} />
+            <ModelsSection models={models} onChange={setModels} onDiscover={handleDiscover} />
 
             <Separator />
 
@@ -635,7 +685,7 @@ function AddProviderDialog({
 
             <Separator />
 
-            <ModelsSection models={models} onChange={setModels} />
+            <ModelsSection models={models} onChange={setModels} onDiscover={handleDiscover} />
           </TabsContent>
         </Tabs>
 

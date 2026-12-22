@@ -69,6 +69,12 @@ export interface ConfiguredModel {
   modelId: string;
   /** 所属提供商名称，用于分组/提示。 */
   providerName: string;
+  /** 以下字段供 AI harness 调用后端代理时使用。 */
+  apiKey: string;
+  apiBaseUrl: string;
+  protocol: string;
+  providerKind: ProviderKind;
+  providerKey: string;
 }
 
 /**
@@ -91,6 +97,11 @@ export function getConfiguredModels(): ConfiguredModel[] {
         label: (model.displayName ?? "").trim() || modelId,
         modelId,
         providerName: provider.name,
+        apiKey: provider.apiKey ?? "",
+        apiBaseUrl: provider.apiBaseUrl ?? "",
+        protocol: provider.protocol ?? "openai-chat",
+        providerKind: provider.kind ?? "custom",
+        providerKey: provider.providerKey ?? "",
       });
     }
   }

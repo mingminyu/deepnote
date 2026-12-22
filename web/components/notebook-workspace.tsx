@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { flushSync } from "react-dom";
 import {
   ArchiveRestore,
   ChartNoAxesCombined,
@@ -89,6 +90,10 @@ export default function NotebookWorkspace() {
   const [shareOpen, setShareOpen] = React.useState(false);
   const [shareTarget, setShareTarget] = React.useState<NotebookDetail | null>(null);
   const [activeId, setActiveId] = React.useState<number | null>(null);
+  /** 最近获得焦点/点击 AI 图标的代码单元，作为 AI 代码写入目标。 */
+  const [focusedCellId, setFocusedCellId] = React.useState<string | null>(null);
+  /** 递增令牌：通知底部 AI 输入框聚焦文本框。 */
+  const [aiFocusToken, setAiFocusToken] = React.useState(0);
   const [openTabs, setOpenTabs] = React.useState<OpenTab[]>(() => {
     if (typeof window === "undefined") return [];
     try {
@@ -611,6 +616,46 @@ export default function NotebookWorkspace() {
     }));
   }
 
+  /** AI 代码写入目标：最近聚焦的单元，否则第一个单元。 */
+  function aiTargetCell(): NotebookCell | undefined {
+    if (!notebook || notebook.cells.length === 0) return undefined;
+    return (
+      notebook.cells.find((cell) => cell.id === focusedCellId) ?? notebook.cells[0]
+    );
+  }
+
+  /** 把 AI 生成的代码写入目标单元。 */
+  function applyAiCode(code: string) {
+    const target = aiTargetCell();
+    if (!target) {
+      toast.error("当前笔记没有可写入的代码单元");
+      return;
+    }
+    patchCell(target.id, { source: code });
+    setFocusedCellId(target.id);
+    toast.success("代码已写入当前单元");
+  }
+
+  /**
+   * AI 交互返回 SQL：自动在目标单元后新建一个 SQL 单元并写入 SQL。
+   * 数据源保持「默认数据源」（dataSourceId=0，动态跟随笔记设置）；
+   * 笔记已配置默认数据源时直接入队执行，未配置则由执行流程提示先选择数据源。
+   * 返回是否已按默认数据源自动执行，供 AI 气泡展示对应提示。
+   */
+  function runAiSql(code: string): boolean {
+    const executed = Boolean(notebookRef.current?.defaultDataSourceId);
+    const cell: NotebookCell = { ...notebooksApi.newCell("sql"), source: code };
+    // 用 flushSync 同步提交：notebookRef 在本次调用内立即包含新单元，
+    // 避免依赖定时器等待渲染导致的执行竞态（后台标签页下定时器会被节流）。
+    // AI 生成的 SQL 单元固定追加到笔记本末尾。
+    flushSync(() => {
+      mutate((current) => ({ ...current, cells: [...current.cells, cell] }));
+      setFocusedCellId(cell.id);
+    });
+    runCell(cell.id);
+    return executed;
+  }
+
   /** 评论由服务端写入，基于最新本地状态同步且不改变保存状态。 */
   function patchCellSilent(
     id: string,
@@ -838,7 +883,8 @@ export default function NotebookWorkspace() {
   }
 
   function openAiAssistant() {
-    toast.info("AI 助手即将上线");
+    // 聚焦底部 AI 输入框；当前目标单元由各单元的 onFocus 已记录。
+    setAiFocusToken((value) => value + 1);
   }
 
   // ------------------------------------------------------------- versions ----
@@ -1253,6 +1299,7 @@ export default function NotebookWorkspace() {
                       onRun={() => runCell(cell.id)}
                       onStop={() => void stopCell(cell.id)}
                       onAi={openAiAssistant}
+                      onFocus={() => setFocusedCellId(cell.id)}
                       onAddComment={(content) => addComment(cell.id, content)}
                       onUpdateComment={(commentId, content) =>
                         updateComment(cell.id, commentId, content)
@@ -1264,7 +1311,13 @@ export default function NotebookWorkspace() {
               </div>
               <div className="shrink-0 bg-white px-6 pb-3 pt-2">
                 <div className={`mx-auto ${widthClass}`}>
-                  <NotebookAiInput />
+                  <NotebookAiInput
+                    currentCode={aiTargetCell()?.source ?? ""}
+                    language={aiTargetCell()?.language === "sql" ? "sql" : "python"}
+                    onApplyCode={applyAiCode}
+                    onAutoRunSql={runAiSql}
+                    focusToken={aiFocusToken}
+                  />
                 </div>
               </div>
             </div>

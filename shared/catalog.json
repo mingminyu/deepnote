@@ -14,9 +14,9 @@
       "title": "数据应用",
       "icon": "Database",
       "children": [
-        { "key": "dataSources.connections", "title": "数据连接", "path": "/datasources/connections/" },
         { "key": "dataSources.features", "title": "特征仓库", "path": "/datasources/features/" },
-        { "key": "dataSources.datasets", "title": "数据集", "path": "/datasources/datasets/" }
+        { "key": "dataSources.datasets", "title": "数据集", "path": "/datasources/datasets/" },
+        { "key": "dataSources.connections", "title": "数据连接", "path": "/datasources/connections/" }
       ]
     },
     {

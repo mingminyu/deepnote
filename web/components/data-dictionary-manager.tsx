@@ -22,6 +22,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 
 import { DataDictionaryCategoryDialog } from "@/components/data-dictionary-category-dialog";
@@ -257,6 +258,7 @@ function TableCellEditor({
 }
 
 export function DataDictionaryManager() {
+  const router = useRouter();
   const { can } = useSession();
   const canView = can("action:dataDictionary:view");
   const canCreate = can("action:dataDictionary:create");
@@ -667,10 +669,10 @@ export function DataDictionaryManager() {
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
-                          title="在新标签页查看字段信息"
+                          title="查看字段信息"
                           className="truncate font-mono text-sm text-emerald-700 hover:underline"
                           onClick={() =>
-                            window.open(`/workspace/dictionary/?table=${row.id}`, "_blank")
+                            router.push(`/workspace/dictionary/?table=${row.id}`)
                           }
                         >
                           {row.databaseName}.{row.tableName}
