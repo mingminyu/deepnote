@@ -170,6 +170,11 @@
   color: #b45309;
 }
 
+/* Monaco 右键菜单挂在 .monaco-editor 内部，确保浮于同单元工具条与相邻单元之上 */
+.monaco-editor .context-view {
+  z-index: 10000 !important;
+}
+
 /* highlight.js 浅色主题 token */
 .hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-type { color: #7c3aed; }
 .hljs-string, .hljs-attr, .hljs-template-variable, .hljs-addition { color: #059669; }

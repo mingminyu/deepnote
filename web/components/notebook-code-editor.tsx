@@ -4,7 +4,11 @@ import Editor, { loader, type Monaco } from "@monaco-editor/react";
 import * as React from "react";
 import type * as monacoNs from "monaco-editor";
 
-import type { CellLanguage } from "@/lib/notebooks";
+import {
+  completePython,
+  type PythonCompletionPayload,
+  type CellLanguage,
+} from "@/lib/notebooks";
 
 // Monaco 资源自托管于 public/monaco/vs（内网部署不依赖 CDN）
 loader.config({ paths: { vs: "/monaco/vs" } });
@@ -77,6 +81,95 @@ const SQL_SNIPPETS: Array<{ label: string; body: string; detail: string }> = [
 
 let sqlCompletionRegistered = false;
 
+// --------------------------------------------------------------------------- //
+// Jupyter 式 Python 补全：由常驻内核返回运行时变量 + IPython/Jedi 结果
+// --------------------------------------------------------------------------- //
+let pythonCompletionRegistered = false;
+let pythonCompletionContext = { notebookId: 0, kernel: "" };
+let pythonKindMap: Record<string, monacoNs.languages.CompletionItemKind> = {};
+const pythonCompletionCache = new Map<string, PythonCompletionPayload>();
+
+function registerPythonCompletions(
+  monaco: Monaco,
+  notebookId: number,
+  kernel: string
+) {
+  if (
+    pythonCompletionContext.notebookId !== notebookId ||
+    pythonCompletionContext.kernel !== kernel
+  ) {
+    pythonCompletionCache.clear();
+  }
+  pythonCompletionContext = { notebookId, kernel };
+  if (pythonCompletionRegistered) return;
+  pythonCompletionRegistered = true;
+  const K = monaco.languages.CompletionItemKind;
+  pythonKindMap = {
+    module: K.Module,
+    function: K.Function,
+    method: K.Method,
+    class: K.Class,
+    keyword: K.Keyword,
+    file: K.File,
+    folder: K.Folder,
+    variable: K.Variable,
+    property: K.Property,
+  };
+
+  monaco.languages.registerCompletionItemProvider("python", {
+    triggerCharacters: ["."],
+    provideCompletionItems: async (
+      model: monacoNs.editor.ITextModel,
+      position: monacoNs.Position,
+      token: monacoNs.CancellationToken
+    ) => {
+      const ctx = pythonCompletionContext;
+      if (!ctx.notebookId) return { suggestions: [] };
+      const code = model.getValue();
+      const cursor = model.getOffsetAt(position);
+      const cacheKey = `${ctx.notebookId}|${ctx.kernel}|${cursor}|${code.slice(
+        Math.max(0, cursor - 400),
+        cursor
+      )}`;
+      let payload = pythonCompletionCache.get(cacheKey);
+      if (!payload) {
+        try {
+          payload = await completePython(ctx.notebookId, code, cursor);
+          if (pythonCompletionCache.size >= 80) pythonCompletionCache.clear();
+          pythonCompletionCache.set(cacheKey, payload);
+        } catch {
+          return { suggestions: [] };
+        }
+      }
+      if (token.isCancellationRequested || !payload.completions.length) {
+        return { suggestions: [] };
+      }
+      const start = model.getPositionAt(
+        Math.max(0, Math.min(payload.start, code.length))
+      );
+      const end = model.getPositionAt(
+        Math.max(0, Math.min(payload.end, code.length))
+      );
+      const range = {
+        startLineNumber: start.lineNumber,
+        startColumn: start.column,
+        endLineNumber: end.lineNumber,
+        endColumn: end.column,
+      };
+      return {
+        suggestions: payload.completions.map((item, index) => ({
+          label: item.label,
+          kind: pythonKindMap[item.kind] ?? K.Property,
+          detail: item.detail || undefined,
+          insertText: item.label,
+          range,
+          sortText: item.sortText ?? String(index).padStart(4, "0"),
+        })),
+      };
+    },
+  });
+}
+
 function registerSqlCompletions(monaco: Monaco) {
   if (sqlCompletionRegistered) return;
   sqlCompletionRegistered = true;
@@ -131,6 +224,8 @@ export default function NotebookCodeEditor({
   language,
   editable,
   fontSize,
+  notebookId = 0,
+  kernel = "",
   highlightMode = false,
   highlightLines = [],
   onLineNumberClick,
@@ -143,6 +238,9 @@ export default function NotebookCodeEditor({
   language: CellLanguage;
   editable: boolean;
   fontSize: number;
+  /** 笔记 ID 与解释器，用于向常驻内核请求 Jupyter 式 Python 补全。 */
+  notebookId?: number;
+  kernel?: string;
   /** 行高亮编辑模式：开启后点击行号可新增 / 取消高亮；关闭时高亮仍显示但不影响编辑与运行。 */
   highlightMode?: boolean;
   highlightLines?: number[];
@@ -162,6 +260,7 @@ export default function NotebookCodeEditor({
   const highlightModeRef = React.useRef(highlightMode);
   const onLineNumberClickRef = React.useRef(onLineNumberClick);
   const [, setEditorReady] = React.useState(false);
+  const [contextMenuOpen, setContextMenuOpen] = React.useState(false);
   highlightModeRef.current = highlightMode;
   onLineNumberClickRef.current = onLineNumberClick;
 
@@ -174,8 +273,11 @@ export default function NotebookCodeEditor({
     (line) => line >= 1 && line <= lineCount
   );
   const highlightVisible = highlightMode || visibleHighlightLines.length > 0;
+  // Monaco 右键菜单挂载在 .monaco-editor 内部，默认 z-[1] 会被 DOM 中更靠后的
+  // 相邻单元编辑器（同为 z-[1]）与悬浮工具条（z-30/z-40）盖住；聚焦时整体抬高层级，
+  // 保证右键菜单始终位于所有单元之上。
   const wrapperClass = [
-    "relative z-[1]",
+    contextMenuOpen ? "relative z-[60]" : "relative z-[1] focus-within:z-[60]",
     highlightVisible ? "nb-highlight-mode" : "",
     highlightMode ? "nb-highlight-interactive" : "",
   ]
@@ -183,7 +285,16 @@ export default function NotebookCodeEditor({
     .join(" ");
 
   return (
-    <div className="relative" onKeyDown={onKeyDown}>
+    <div
+      className="relative"
+      onKeyDown={onKeyDown}
+      onContextMenuCapture={() => setContextMenuOpen(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setContextMenuOpen(false);
+        }
+      }}
+    >
       {visibleHighlightLines.length > 0 && (
         <div className="nb-highlight-overlay" aria-hidden="true">
           {visibleHighlightLines.map((line) => (
@@ -206,7 +317,12 @@ export default function NotebookCodeEditor({
           editorRef.current = editor;
           setEditorReady(true);
           registerSqlCompletions(monaco);
-          editor.onDidFocusEditorText(() => onFocus?.());
+          if (notebookId > 0) registerPythonCompletions(monaco, notebookId, kernel);
+          editor.onDidFocusEditorText(() => {
+            // 运行单元后变量可能变化，重新聚焦时清空补全缓存
+            pythonCompletionCache.clear();
+            onFocus?.();
+          });
           mouseDisposableRef.current?.dispose();
           mouseDisposableRef.current = editor.onMouseDown((event) => {
             if (!highlightModeRef.current) return;
@@ -227,8 +343,10 @@ export default function NotebookCodeEditor({
           readOnlyMessage: { value: readOnlyMessage },
           fontSize,
           lineHeight,
-          fontFamily:
-            "ui-monospace, SFMono-Regular, Menlo, Monaco, 'JetBrains Mono', monospace",
+          // 固定使用等宽字体栈，保证空格与字母宽度一致（避免 ui-monospace 在部分系统回退导致空格偏宽）
+          fontFamily: "Consolas, 'Courier New', monospace",
+          fontLigatures: false,
+          letterSpacing: 0,
           minimap: { enabled: false },
           lineNumbers: "on",
           lineNumbersMinChars: 2,
@@ -243,7 +361,10 @@ export default function NotebookCodeEditor({
           wordWrap: "on",
           // Markdown（Zensical）以 4 空格缩进表达嵌套结构，关闭自动缩进避免逐行累加缩进
           autoIndent: language === "markdown" ? "none" : "advanced",
-          detectIndentation: language !== "markdown",
+          // SQL 统一 2 空格缩进；其余语言按内容检测（Python 仍保持 4 空格）
+          tabSize: language === "sql" ? 2 : 4,
+          insertSpaces: true,
+          detectIndentation: language !== "markdown" && language !== "sql",
           scrollbar: {
             verticalScrollbarSize: 8,
             horizontalScrollbarSize: 8,
@@ -251,7 +372,16 @@ export default function NotebookCodeEditor({
           },
           padding: { top: 4, bottom: 4 },
           contextmenu: editable,
-          quickSuggestions: editable,
+          quickSuggestions: editable && language === "python"
+            ? { other: true, comments: false, strings: false }
+            : editable,
+          quickSuggestionsDelay: 80,
+          suggestOnTriggerCharacters: true,
+          wordBasedSuggestions: language === "python" ? "off" : "currentDocument",
+          // Jupyter 习惯：Enter 换行、Tab 接受补全
+          acceptSuggestionOnEnter: language === "python" ? "off" : "on",
+          tabCompletion: "on",
+          suggestSelection: "first",
           occurrencesHighlight: editable ? "singleFile" : "off",
           selectionHighlight: editable,
           matchBrackets: editable ? "near" : "never",

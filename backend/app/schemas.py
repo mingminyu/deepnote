@@ -151,6 +151,13 @@ class PythonExecRequest(BaseModel):
     code: str
 
 
+class PythonCompleteRequest(BaseModel):
+    notebook_id: int
+    kernel: str = ""
+    code: str
+    cursor: int = 0
+
+
 class SqlExecRequest(BaseModel):
     data_source_id: int
     sql: str

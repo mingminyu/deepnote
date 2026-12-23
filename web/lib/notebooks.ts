@@ -1,4 +1,4 @@
-import { api } from "@/lib/api";
+import { api, ApiError, API_BASE, getToken } from "@/lib/api";
 import type { DataSourceOption } from "@/lib/data-sources";
 
 export function errMsg(error: unknown): string {
@@ -380,6 +380,176 @@ export function runPython(notebookId: number, code: string, signal?: AbortSignal
   return api<PythonRunResult>("/api/notebooks/execute/python", {
     method: "POST",
     body: JSON.stringify({ notebook_id: notebookId, code }),
+    signal,
+  });
+}
+
+/** 按终端语义解析 \r 与 ANSI 控制序列，使 tqdm / rich 进度条在输出区原地刷新。 */
+export function normalizeStreamText(text: string): string {
+  const lines: string[] = [""];
+  let row = 0;
+  let col = 0;
+  const ensureRow = () => {
+    while (lines.length <= row) lines.push("");
+  };
+  const putChar = (ch: string) => {
+    ensureRow();
+    const line = lines[row];
+    lines[row] = line.slice(0, col).padEnd(col, " ") + ch + line.slice(col + 1);
+    col += 1;
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "\r") {
+      col = 0;
+      continue;
+    }
+    if (ch === "\n") {
+      row += 1;
+      col = 0;
+      ensureRow();
+      continue;
+    }
+    if (ch === "\b") {
+      col = Math.max(0, col - 1);
+      continue;
+    }
+    if (ch === "\u001b" && text[i + 1] === "[") {
+      let j = i + 2;
+      while (j < text.length && !/[A-Za-z@~]/.test(text[j])) j += 1;
+      if (j >= text.length) break;
+      const body = text.slice(i + 2, j);
+      const final = text[j];
+      const param = (fallback = 1) => {
+        const match = body.match(/\d+/);
+        return match ? Number(match[1]) : fallback;
+      };
+      ensureRow();
+      if (final === "A") {
+        row = Math.max(0, row - param());
+        col = Math.min(col, lines[row].length);
+      } else if (final === "B") {
+        row += param();
+        ensureRow();
+      } else if (final === "C") {
+        col += param();
+      } else if (final === "D") {
+        col = Math.max(0, col - param());
+      } else if (final === "G") {
+        col = Math.max(0, param(1) - 1);
+      } else if (final === "K") {
+        const mode = body.split(";").pop() ?? "0";
+        if (mode === "2") {
+          lines[row] = "";
+        } else if (mode === "1") {
+          lines[row] = " ".repeat(col);
+        } else {
+          lines[row] =
+            lines[row].slice(0, col) +
+            " ".repeat(Math.max(0, lines[row].length - col));
+        }
+      } else if (final === "J" && (body === "2" || body === "3")) {
+        lines.length = 0;
+        lines.push("");
+        row = 0;
+        col = 0;
+      }
+      // 其余 CSI 序列（颜色 m、光标显隐 ?25l/?25h 等）直接忽略。
+      i = j;
+      continue;
+    }
+    if (ch === "\u001b") continue;
+    putChar(ch);
+  }
+  return lines.join("\n");
+}
+
+/** 流式执行 Python 单元：逐块回调 stdout/stderr，最后返回执行结果。 */
+export async function runPythonStream(
+  notebookId: number,
+  code: string,
+  onStream: (name: "stdout" | "stderr", text: string) => void,
+  signal?: AbortSignal
+): Promise<PythonRunResult> {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/notebooks/execute/python/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ notebook_id: notebookId, code }),
+      signal,
+      cache: "no-store",
+    });
+  } catch {
+    throw new ApiError("无法连接后端服务，请确认 FastAPI 已启动", 0);
+  }
+  if (!response.ok) {
+    let detail = `请求失败 (${response.status})`;
+    try {
+      const body = await response.json();
+      if (body?.detail) detail = body.detail;
+    } catch {
+      // keep the generic message
+    }
+    throw new ApiError(detail, response.status);
+  }
+  if (!response.body) return runPython(notebookId, code, signal);
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let result: PythonRunResult | null = null;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const frame = JSON.parse(line);
+      if (frame.type === "stream") {
+        onStream(
+          frame.name === "stderr" ? "stderr" : "stdout",
+          String(frame.text ?? "")
+        );
+      } else if (frame.type === "result") {
+        if (frame.detail) throw new ApiError(String(frame.detail), 400);
+        result = frame as PythonRunResult;
+      }
+    }
+  }
+  if (!result) throw new ApiError("内核未返回结果", 500);
+  return result;
+}
+
+export interface PythonCompletionItem {
+  label: string;
+  kind: string;
+  detail?: string;
+  sortText?: string;
+}
+
+export interface PythonCompletionPayload {
+  completions: PythonCompletionItem[];
+  start: number;
+  end: number;
+  engine: string;
+}
+
+/** 从常驻 Python 内核获取 Jupyter 式补全（运行时变量 + IPython/Jedi）。 */
+export function completePython(
+  notebookId: number,
+  code: string,
+  cursor: number,
+  signal?: AbortSignal
+) {
+  return api<PythonCompletionPayload>("/api/notebooks/complete/python", {
+    method: "POST",
+    body: JSON.stringify({ notebook_id: notebookId, code, cursor }),
     signal,
   });
 }

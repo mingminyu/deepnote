@@ -1002,7 +1002,7 @@ export function NotebookSidebar(props: SidebarProps) {
       className="relative flex shrink-0 flex-col border-r border-slate-200 bg-white"
       style={{ width }}
     >
-      <div className="flex h-11 items-center justify-end border-b border-slate-100 px-3">
+      <div className="flex h-10 items-center justify-end border-b border-slate-100 px-3">
         <div className="flex items-center gap-0.5">
           <Button
             variant="ghost"

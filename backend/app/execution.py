@@ -22,7 +22,7 @@ import time
 from datetime import date, datetime, time as time_type
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .auth import decrypt_password
 
@@ -54,8 +54,47 @@ def _lock_for(notebook_id: int) -> threading.Lock:
 # --------------------------------------------------------------------------- #
 # Kernel discovery
 # --------------------------------------------------------------------------- #
+def _env_python_paths(env: Path) -> list[Path]:
+    """Existing Python executables inside a virtualenv / conda environment root."""
+    rels = (
+        ("python.exe", "Scripts/python.exe")
+        if os.name == "nt"
+        else ("bin/python", "bin/python3")
+    )
+    return [env / rel for rel in rels if (env / rel).is_file()]
+
+
+def _resolve_interpreter(raw: str, resource_dir: str | None = None) -> str:
+    """Resolve a kernelspec ``argv[0]`` (often bare ``python``) to an absolute path.
+
+    conda kernelspecs typically declare ``argv[0] = "python"`` and live at
+    ``<env>/share/jupyter/kernels/<name>``; launching that bare name from the
+    backend cwd would pick up whatever ``python`` is on PATH instead of the
+    conda environment, so we walk up from ``resource_dir`` to find the env root.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    direct = Path(raw)
+    if direct.is_absolute():
+        return str(direct) if direct.is_file() else ""
+    if resource_dir and direct.name.lower().startswith("python"):
+        base = Path(resource_dir).resolve()
+        for parent in (base, *base.parents):
+            found = _env_python_paths(parent)
+            if found:
+                return str(found[0])
+            if len(parent.parts) <= 1:
+                break
+    which = shutil.which(raw)
+    if which:
+        resolved = Path(which).resolve()
+        return str(resolved) if resolved.is_file() else ""
+    return ""
+
+
 def _jupyter_kernelspecs() -> list[tuple[str, str]]:
-    """Enumerate local Jupyter kernelspecs as (interpreter_path, display_name)."""
+    """Enumerate local Jupyter kernelspecs as (absolute_interpreter_path, display_name)."""
     specs: list[tuple[str, str]] = []
 
     # Preferred: ask the local jupyter CLI for every registered kernelspec
@@ -73,7 +112,9 @@ def _jupyter_kernelspecs() -> list[tuple[str, str]]:
             for entry in (data.get("kernelspecs") or {}).values():
                 spec = entry.get("spec") or {}
                 argv = spec.get("argv") or []
-                interpreter = str(argv[0]) if argv else ""
+                interpreter = _resolve_interpreter(
+                    str(argv[0]) if argv else "", entry.get("resource_dir")
+                )
                 if "python" not in Path(interpreter).name.lower():
                     continue
                 name = str(spec.get("display_name") or "")
@@ -111,7 +152,9 @@ def _jupyter_kernelspecs() -> list[tuple[str, str]]:
             try:
                 spec = json.loads(kernel_json.read_text(encoding="utf-8"))
                 argv = spec.get("argv") or []
-                interpreter = str(argv[0]) if argv else ""
+                interpreter = _resolve_interpreter(
+                    str(argv[0]) if argv else "", str(spec_dir)
+                )
                 if "python" not in Path(interpreter).name.lower():
                     continue
                 name = str(spec.get("display_name") or spec_dir.name)
@@ -121,12 +164,68 @@ def _jupyter_kernelspecs() -> list[tuple[str, str]]:
     return specs
 
 
+def _conda_candidates() -> list[tuple[str, str]]:
+    """Return (absolute_python, display_name) for conda base and named envs."""
+    result: list[tuple[str, str]] = []
+    seen: set[Path] = set()
+
+    def add_env(env: Path, name: str) -> None:
+        key = env.resolve()
+        if key in seen:
+            return
+        pythons = _env_python_paths(env)
+        if not pythons:
+            return
+        seen.add(key)
+        result.append((str(pythons[0]), name))
+
+    holders: list[Path] = []
+    conda_exe = os.environ.get("CONDA_EXE")
+    if conda_exe and Path(conda_exe).is_file():
+        holders.append(Path(conda_exe).resolve().parent.parent)
+    conda_bin = shutil.which("conda")
+    if conda_bin:
+        holders.append(Path(conda_bin).resolve().parent.parent)
+    home = Path.home()
+    for base in (
+        home / "miniconda3",
+        home / "anaconda3",
+        home / "miniforge3",
+        home / "mambaforge",
+        home / "AppData" / "Local" / "miniconda3",
+        home / "AppData" / "Local" / "anaconda3",
+        Path("C:/ProgramData/miniconda3"),
+        Path("C:/ProgramData/anaconda3"),
+        Path("/opt/conda"),
+    ):
+        if base.is_dir():
+            holders.append(base)
+
+    for holder in holders:
+        add_env(holder, f"{holder.name} (conda)")
+        envs_dir = holder / "envs"
+        if envs_dir.is_dir():
+            for env in sorted(envs_dir.iterdir()):
+                if env.is_dir():
+                    add_env(env, env.name)
+
+    prefix = os.environ.get("CONDA_PREFIX")
+    if prefix:
+        add_env(Path(prefix), f"{Path(prefix).name} (conda)")
+    other_envs = home / "AppData" / "Local" / "conda" / "conda" / "envs"
+    if other_envs.is_dir():
+        for env in sorted(other_envs.iterdir()):
+            if env.is_dir():
+                add_env(env, env.name)
+    return result
+
+
 def discover_kernels() -> list[dict[str, str]]:
     """Return selectable Python interpreters; the first entry is auto-detect.
 
-    Local Jupyter kernelspecs (``jupyter kernelspec list`` equivalents) are
-    listed first, then well-known virtualenvs. System interpreters are not
-    listed.
+    conda environments are listed first, followed by Jupyter kernelspecs and
+    well-known virtualenvs. Every entry uses an absolute interpreter path so
+    the kernel subprocess always runs with the packages of the chosen env.
     """
     default_path = str(Path(sys.executable))
     kernels: list[dict[str, str]] = [
@@ -140,18 +239,13 @@ def discover_kernels() -> list[dict[str, str]]:
     seen = {default_path}
     seen_names = {"默认（自动探测）"}
 
-    for interpreter, name in _jupyter_kernelspecs():
-        if interpreter in seen or name in seen_names:
-            continue
-        seen.add(interpreter)
-        seen_names.add(name)
-        kernels.append(
-            {"id": interpreter, "name": name, "path": interpreter, "isDefault": "false"}
-        )
+    candidates: list[tuple[str, str]] = _conda_candidates()
+    backend_venv = next(
+        (str(p) for p in _env_python_paths(_BACKEND_ROOT / ".venv")), None
+    )
+    if backend_venv:
+        candidates.append((backend_venv, "Deepnote 后端环境"))
 
-    candidates: list[tuple[str, str]] = [
-        (str(_BACKEND_ROOT / ".venv" / "bin" / "python"), "Deepnote 后端环境"),
-    ]
     home = Path.home()
     for base_name in (".venvs", "virtualenvs", "venvs"):
         base = home / base_name
@@ -160,11 +254,12 @@ def discover_kernels() -> list[dict[str, str]]:
         for env in sorted(base.iterdir()):
             if not env.is_dir():
                 continue
-            for rel in ("bin/python", "bin/python3"):
-                candidate = env / rel
-                if candidate.is_file():
-                    candidates.append((str(candidate), env.name))
-                    break
+            for p in _env_python_paths(env):
+                candidates.append((str(p), env.name))
+                break
+
+    for interpreter, name in _jupyter_kernelspecs():
+        candidates.append((interpreter, name))
 
     for path, name in candidates:
         if path in seen or name in seen_names:
@@ -197,8 +292,52 @@ def _stop_session(notebook_id: int) -> None:
                 pass
 
 
-def _ensure_session(notebook_id: int, kernel: str) -> Any:
+def _session_reader(
+    proc: Any,
+    responses: "queue.Queue[tuple[str, Any]]",
+    state: dict[str, Any],
+    state_lock: threading.Lock,
+) -> None:
+    """The single stdout reader for one kernel session.
+
+    Every execution and completion request shares this reader: spawning a new
+    reader per request leaves previous readers blocked on ``proc.stdout``, so
+    two threads compete for the same protocol line and one request hangs forever.
+    """
+    try:
+        for line in proc.stdout:
+            try:
+                frame = json.loads(line)
+            except json.JSONDecodeError:
+                responses.put(("line", line))
+                continue
+            if isinstance(frame, dict) and frame.get("action") == "stream":
+                with state_lock:
+                    callback = state["callback"]
+                if callback is not None:
+                    try:
+                        callback(
+                            str(frame.get("name") or "stdout"),
+                            str(frame.get("text") or ""),
+                        )
+                    except Exception:  # pragma: no cover - never break the kernel
+                        pass
+                continue
+            responses.put(("line", line))
+    except BaseException as exc:  # pragma: no cover - defensive
+        responses.put(("error", str(exc)))
+    else:
+        responses.put(("error", "内核进程无响应，会话已重启"))
+
+
+def _ensure_session(notebook_id: int, kernel: str) -> dict[str, Any]:
     python = kernel or sys.executable
+    if python in ("python", "python3"):
+        specs = _jupyter_kernelspecs()
+        if specs:
+            python = specs[0][0]
+    elif not Path(python).is_absolute():
+        python = _resolve_interpreter(python) or sys.executable
     with _SESSION_LOCK:
         entry = _SESSIONS.get(notebook_id)
         if (
@@ -206,7 +345,7 @@ def _ensure_session(notebook_id: int, kernel: str) -> Any:
             and entry["kernel"] == python
             and entry["proc"].poll() is None
         ):
-            return entry["proc"]
+            return entry
     _stop_session(notebook_id)
     try:
         proc = subprocess.Popen(
@@ -221,9 +360,21 @@ def _ensure_session(notebook_id: int, kernel: str) -> Any:
         )
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"无法启动内核 {python}: {exc}") from exc
+    entry: dict[str, Any] = {
+        "proc": proc,
+        "kernel": python,
+        "responses": queue.Queue(),
+        "state": {"callback": None},
+        "state_lock": threading.Lock(),
+    }
     with _SESSION_LOCK:
-        _SESSIONS[notebook_id] = {"proc": proc, "kernel": python}
-    return proc
+        _SESSIONS[notebook_id] = entry
+    threading.Thread(
+        target=_session_reader,
+        args=(proc, entry["responses"], entry["state"], entry["state_lock"]),
+        daemon=True,
+    ).start()
+    return entry
 
 
 def _error_outputs(ename: str, evalue: str, traceback_text: str = "") -> list[dict[str, Any]]:
@@ -237,13 +388,19 @@ def _error_outputs(ename: str, evalue: str, traceback_text: str = "") -> list[di
     ]
 
 
-def _execute_python_impl(notebook_id: int, kernel: str, code: str) -> dict[str, Any]:
+def _execute_python_impl(
+    notebook_id: int,
+    kernel: str,
+    code: str,
+    on_stream: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
     """Run one cell in the notebook's persistent Python session."""
     if not code.strip():
         return {"ok": True, "execution_count": 0, "outputs": []}
 
     with _lock_for(notebook_id):
-        proc = _ensure_session(notebook_id, kernel)
+        entry = _ensure_session(notebook_id, kernel)
+        proc = entry["proc"]
         request = json.dumps({"code": code}, ensure_ascii=False) + "\n"
 
         def send(target: Any) -> None:
@@ -254,7 +411,8 @@ def _execute_python_impl(notebook_id: int, kernel: str, code: str) -> dict[str, 
             send(proc)
         except (BrokenPipeError, OSError):
             _stop_session(notebook_id)
-            proc = _ensure_session(notebook_id, kernel)
+            entry = _ensure_session(notebook_id, kernel)
+            proc = entry["proc"]
             try:
                 send(proc)
             except (BrokenPipeError, OSError) as exc:
@@ -264,17 +422,14 @@ def _execute_python_impl(notebook_id: int, kernel: str, code: str) -> dict[str, 
                     "outputs": _error_outputs("KernelError", str(exc)),
                 }
 
-        result_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
-
-        def reader() -> None:
-            try:
-                result_queue.put(("line", proc.stdout.readline()))
-            except BaseException as exc:  # pragma: no cover - defensive
-                result_queue.put(("error", str(exc)))
-
-        threading.Thread(target=reader, daemon=True).start()
+        with entry["state_lock"]:
+            entry["state"]["callback"] = on_stream
         # 单元格执行不设超时：长时间运行的任务由用户点「停止」主动中断。
-        kind, value = result_queue.get()
+        try:
+            kind, value = entry["responses"].get()
+        finally:
+            with entry["state_lock"]:
+                entry["state"]["callback"] = None
         if kind == "error" or not value:
             _stop_session(notebook_id)
             return {
@@ -294,15 +449,87 @@ def _execute_python_impl(notebook_id: int, kernel: str, code: str) -> dict[str, 
             }
 
 
-def execute_python(notebook_id: int, kernel: str, code: str) -> dict[str, Any]:
-    """Run one cell, annotating the result with timestamps and duration."""
+def complete_python(
+    notebook_id: int, kernel: str, code: str, cursor: int
+) -> dict[str, Any]:
+    """Ask the notebook's persistent Python kernel for Jupyter-style completions.
+
+    Acquires the per-notebook execution lock with a short timeout so typing
+    never stalls while a long-running cell is active. A completion timeout
+    restarts the session to prevent stdout protocol desynchronisation.
+    """
+    cursor = max(0, min(int(cursor), len(code)))
+    empty = {"completions": [], "start": cursor, "end": cursor, "engine": "busy"}
+    lock = _lock_for(notebook_id)
+    if not lock.acquire(timeout=0.3):
+        return empty
+    try:
+        entry = _ensure_session(notebook_id, kernel)
+        proc = entry["proc"]
+        request = (
+            json.dumps(
+                {"action": "complete", "code": code, "cursor": cursor},
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
+        def send(target: Any) -> None:
+            target.stdin.write(request)
+            target.stdin.flush()
+
+        try:
+            send(proc)
+        except (BrokenPipeError, OSError):
+            _stop_session(notebook_id)
+            entry = _ensure_session(notebook_id, kernel)
+            proc = entry["proc"]
+            try:
+                send(proc)
+            except (BrokenPipeError, OSError):
+                return empty
+
+        try:
+            kind, value = entry["responses"].get(timeout=2.0)
+        except queue.Empty:
+            _stop_session(notebook_id)
+            return {**empty, "engine": "timeout"}
+        if kind == "error" or not value:
+            _stop_session(notebook_id)
+            return {**empty, "engine": "error"}
+        try:
+            response = json.loads(value)
+            if isinstance(response, dict) and isinstance(response.get("completions"), list):
+                return response
+        except json.JSONDecodeError:
+            pass
+        _stop_session(notebook_id)
+        return {**empty, "engine": "protocol"}
+    except RuntimeError:
+        return empty
+    finally:
+        lock.release()
+
+
+def execute_python_with_stream(
+    notebook_id: int,
+    kernel: str,
+    code: str,
+    on_stream: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Run one cell, streaming stdout/stderr chunks and annotating the result."""
     started_at = _timestamp()
     started = time.perf_counter()
-    result = _execute_python_impl(notebook_id, kernel, code)
+    result = _execute_python_impl(notebook_id, kernel, code, on_stream=on_stream)
     result.setdefault("started_at", started_at)
     result["finished_at"] = _timestamp()
     result["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
     return result
+
+
+def execute_python(notebook_id: int, kernel: str, code: str) -> dict[str, Any]:
+    """Run one cell, annotating the result with timestamps and duration."""
+    return execute_python_with_stream(notebook_id, kernel, code)
 
 
 def interrupt_python(notebook_id: int) -> bool:

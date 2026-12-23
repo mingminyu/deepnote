@@ -86,7 +86,7 @@ function hasNotebookPermission(
   );
 }
 
-/** 鼠标与键盘无操作多久后触发自动保存（毫秒）。 */
+/** 单元格内容停止变更多久后触发自动保存（毫秒）。 */
 const AUTO_SAVE_IDLE_MS = 1_000;
 
 export default function NotebookWorkspace() {
@@ -202,6 +202,12 @@ export default function NotebookWorkspace() {
   const notebookRef = React.useRef<NotebookDetail | null>(notebook);
   const statusRef = React.useRef(saveStatus);
   const saveChainRef = React.useRef<Promise<unknown>>(Promise.resolve());
+  /** 自动保存并发保护：本地每次变更递增 editSeq；保存请求携带发起时的 seq，
+   *  回写时若 seq 已落后说明期间又有新输入，绝不覆盖本地 cells / 清 dirty。 */
+  const editSeqRef = React.useRef(0);
+  const savedSeqRef = React.useRef(0);
+  const savingRef = React.useRef(false);
+  const lastEditRef = React.useRef(Date.now());
   // 单元执行：同一时刻最多一个单元真正运行，其余按提交顺序排队。
   const runQueueRef = React.useRef<string[]>([]);
   const runningRef = React.useRef<string | null>(null);
@@ -209,7 +215,7 @@ export default function NotebookWorkspace() {
   notebookRef.current = notebook;
   statusRef.current = saveStatus;
 
-  /** 所有保存请求串行执行，避免自动保存与设置保存相互覆盖。 */
+  /** 所有保存请求串行执行，并携带发起时的编辑版本号。 */
   function persistNotebook(
     current: NotebookDetail,
     settings?: {
@@ -219,6 +225,8 @@ export default function NotebookWorkspace() {
       kernel?: string;
     }
   ) {
+    const seq = editSeqRef.current;
+    const notebookId = current.id;
     const payload = {
       name: current.name,
       kernel: settings?.kernel ?? current.kernel,
@@ -229,13 +237,47 @@ export default function NotebookWorkspace() {
       font_size: settings?.fontSize ?? current.fontSize,
     };
     const job = saveChainRef.current.then(() =>
-      notebooksApi.saveNotebook(current.id, payload)
+      notebooksApi.saveNotebook(notebookId, payload)
     );
     saveChainRef.current = job.then(
       () => undefined,
       () => undefined
     );
-    return job;
+    return job.then((saved) => ({ saved, seq, notebookId }));
+  }
+
+  type SaveResult = Awaited<ReturnType<typeof persistNotebook>>;
+
+  /** 仅同步时间戳与设置字段，不回写旧 cells；有新编辑时保留 dirty 等待下一轮保存。 */
+  function finishSave(
+    result: SaveResult,
+    settings?: {
+      widthMode?: NotebookWidthMode;
+      defaultDataSourceId?: number;
+      fontSize?: NotebookFontSize;
+      kernel?: string;
+    }
+  ) {
+    if (notebookRef.current?.id !== result.notebookId) return;
+    if (result.seq === editSeqRef.current) {
+      savedSeqRef.current = result.seq;
+      setNotebook((previous) =>
+        previous && previous.id === result.notebookId
+          ? { ...previous, updatedAt: result.saved.updatedAt, ...(settings ?? {}) }
+          : previous
+      );
+      setSaveStatus("saved");
+    } else {
+      setSaveStatus("dirty");
+    }
+  }
+
+  /** 从服务端重新加载后重置版本基线，避免旧保存回写污染新状态。 */
+  function applyServerNotebook(data: NotebookDetail) {
+    editSeqRef.current += 1;
+    savedSeqRef.current = editSeqRef.current;
+    setNotebook(data);
+    setSaveStatus("saved");
   }
 
   /** 打开设置弹窗时从服务端最新数据初始化草稿。 */
@@ -266,15 +308,16 @@ export default function NotebookWorkspace() {
     const current = notebookRef.current;
     if (!current) return;
     setSettingsBusy(true);
+    savingRef.current = true;
     try {
-      const saved = await persistNotebook(current, settingsDraft);
-      setNotebook(saved);
-      setSaveStatus("saved");
+      const result = await persistNotebook(current, settingsDraft);
+      finishSave(result, settingsDraft);
       setSettingsOpen(false);
       toast.success("笔记设置已保存");
     } catch (error) {
       toast.error(`保存设置失败：${errMsg(error)}`);
     } finally {
+      savingRef.current = false;
       setSettingsBusy(false);
     }
   }
@@ -328,6 +371,9 @@ export default function NotebookWorkspace() {
     runAbortRef.current?.abort();
     runningRef.current = null;
     setRunningId(null);
+    // 旧笔记的在途保存结果不得回写到新笔记状态。
+    editSeqRef.current += 1;
+    savedSeqRef.current = editSeqRef.current;
     if (activeId === null) {
       setNotebook(null);
       setSettingsOpen(false);
@@ -336,10 +382,7 @@ export default function NotebookWorkspace() {
     setSettingsOpen(false);
     notebooksApi
       .getNotebook(activeId)
-      .then((data) => {
-        setNotebook(data);
-        setSaveStatus("saved");
-      })
+      .then(applyServerNotebook)
       .catch((error) => toast.error(errMsg(error)));
   }, [activeId]);
 
@@ -347,74 +390,76 @@ export default function NotebookWorkspace() {
     window.localStorage.setItem("deepnote.analysis.sidebarWidth", String(sidebarWidth));
   }, [sidebarWidth]);
 
-  // 自动保存：等待鼠标与键盘无操作 AUTO_SAVE_IDLE_MS 后写盘，编辑过程中不打断。
-  const lastActivityRef = React.useRef(Date.now());
-
-  React.useEffect(() => {
-    const mark = () => {
-      lastActivityRef.current = Date.now();
-    };
-    const events: Array<keyof WindowEventMap> = [
-      "pointerdown",
-      "keydown",
-      "mousemove",
-      "wheel",
-    ];
-    events.forEach((event) =>
-      window.addEventListener(event, mark, { passive: true })
-    );
-    return () => events.forEach((event) => window.removeEventListener(event, mark));
-  }, []);
-
+  // 自动保存：以最后一次单元格内容变更为准，空闲 AUTO_SAVE_IDLE_MS 后写盘；
+  // 保存期间继续输入不会回滚编辑器内容，而是保留 dirty 并排队保存最新版本。
   React.useEffect(() => {
     if (!notebook || saveStatus !== "dirty") return;
     const timer = window.setInterval(async () => {
-      if (Date.now() - lastActivityRef.current < AUTO_SAVE_IDLE_MS) return;
+      if (savingRef.current) return;
+      if (Date.now() - lastEditRef.current < AUTO_SAVE_IDLE_MS) return;
       const current = notebookRef.current;
       if (!current) return;
       if (!hasNotebookPermission(current, "edit") || notebookArchived(current.dirId)) {
         setSaveStatus("saved");
         return;
       }
+      savingRef.current = true;
       setSaveStatus("saving");
       try {
-        const saved = await persistNotebook(current);
-        setNotebook(saved);
-        setSaveStatus("saved");
+        const result = await persistNotebook(current);
+        finishSave(result);
         setTree((previous) => ({
           ...previous,
           notebooks: previous.notebooks.map((item) =>
-            item.id === saved.id ? { ...item, name: saved.name, kernel: saved.kernel } : item
+            item.id === result.saved.id
+              ? { ...item, name: result.saved.name, kernel: result.saved.kernel }
+              : item
           ),
         }));
       } catch (error) {
         toast.error(`自动保存失败：${errMsg(error)}`);
         setSaveStatus("dirty");
+      } finally {
+        savingRef.current = false;
       }
-    }, 1000);
+    }, 250);
     return () => window.clearInterval(timer);
-  }, [notebook, saveStatus]);
+  }, [notebook?.id, saveStatus]);
 
   function mutate(update: (current: NotebookDetail) => NotebookDetail) {
+    editSeqRef.current += 1;
+    lastEditRef.current = Date.now();
     setNotebook((previous) => (previous ? update(previous) : previous));
     setSaveStatus("dirty");
   }
 
+  /** 立即落盘：等待在途保存结束，若期间又有输入则继续保存最新版本。 */
   async function flushSave() {
-    const current = notebookRef.current;
-    if (!current || statusRef.current !== "dirty") return;
-    // 归档项目或权限不足时只读：不保存，避免后端 403。
-    if (
-      !hasNotebookPermission(current, "edit") ||
-      notebookArchived(current.dirId)
-    )
-      return;
-    try {
-      const saved = await persistNotebook(current);
-      setNotebook(saved);
-      setSaveStatus("saved");
-    } catch (error) {
-      toast.error(`保存失败：${errMsg(error)}`);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await saveChainRef.current;
+      const current = notebookRef.current;
+      if (!current) return;
+      // 归档项目或权限不足时只读：不保存，避免后端 403。
+      if (
+        !hasNotebookPermission(current, "edit") ||
+        notebookArchived(current.dirId)
+      )
+        return;
+      if (savedSeqRef.current >= editSeqRef.current && statusRef.current === "saved")
+        return;
+      savingRef.current = true;
+      setSaveStatus("saving");
+      try {
+        const result = await persistNotebook(current);
+        finishSave(result);
+        if (savedSeqRef.current >= editSeqRef.current) return;
+      } catch (error) {
+        toast.error(`保存失败：${errMsg(error)}`);
+        setSaveStatus("dirty");
+        return;
+      } finally {
+        savingRef.current = false;
+      }
     }
   }
 
@@ -742,6 +787,8 @@ export default function NotebookWorkspace() {
     id: string,
     updater: (cell: NotebookCell) => NotebookCell
   ) {
+    editSeqRef.current += 1;
+    lastEditRef.current = Date.now();
     setNotebook((previous) =>
       previous
         ? {
@@ -900,7 +947,7 @@ export default function NotebookWorkspace() {
       if (cell.language === "sql") {
         const dataSourceId = cell.dataSourceId || current.defaultDataSourceId;
         if (!dataSourceId) {
-          toast.error("请先在笔记设置中选择默认数据源，或为该单元选择数据源");
+          toast.error("请先在笔记设置中选择 SQL 数据源，或为该单元选择数据源");
           return;
         }
         const result = await notebooksApi.runSql(
@@ -916,9 +963,43 @@ export default function NotebookWorkspace() {
         return;
       }
 
-      const result = await notebooksApi.runPython(
+      const d = new Date();
+      const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+      const liveStartedAt = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+      // 重跑前清空旧输出与时长，避免旧进度条与新进度条同时显示。
+      patchCell(cellId, { outputs: [], startedAt: undefined, durationMs: undefined });
+      // 流式输出仅更新视图，不触碰 editSeq / 自动保存；执行结束后由 patchCell 一次性落盘最终结果。
+      const result = await notebooksApi.runPythonStream(
         current.id,
         cell.source,
+        (name, text) => {
+          if (controller.signal.aborted) return;
+          setNotebook((previous) =>
+            previous
+              ? {
+                  ...previous,
+                  cells: previous.cells.map((item) => {
+                    if (item.id !== cellId) return item;
+                    const outputs = [...item.outputs];
+                    const last = outputs[outputs.length - 1];
+                    if (last?.output_type === "stream" && last.name === name) {
+                      outputs[outputs.length - 1] = {
+                        ...last,
+                        text: (last.text ?? "") + text,
+                      };
+                    } else {
+                      outputs.push({ output_type: "stream", name, text });
+                    }
+                    return {
+                      ...item,
+                      outputs,
+                      startedAt: item.startedAt ?? liveStartedAt,
+                    };
+                  }),
+                }
+              : previous
+          );
+        },
         controller.signal
       );
       if (controller.signal.aborted) return;
@@ -1024,8 +1105,7 @@ export default function NotebookWorkspace() {
       return;
     try {
       const restored = await notebooksApi.restoreVersion(notebook.id, version);
-      setNotebook(restored);
-      setSaveStatus("saved");
+      applyServerNotebook(restored);
       setVersions(await notebooksApi.getVersions(notebook.id));
       await refreshTree();
       toast.success(`已恢复到 v${version}（当前内容已自动备份）`);
@@ -1106,8 +1186,7 @@ export default function NotebookWorkspace() {
       // 等树刷新后重取笔记，恢复可编辑状态。
       if (notebook) {
         const fresh = await notebooksApi.getNotebook(notebook.id);
-        setNotebook(fresh);
-        setSaveStatus("saved");
+        applyServerNotebook(fresh);
       }
       toast.success(`项目「${dir.name}」已解除归档，可继续编辑`);
     } catch (error) {
@@ -1360,8 +1439,7 @@ export default function NotebookWorkspace() {
                   onClick={async () => {
                     await flushSave();
                     const data = await notebooksApi.getNotebook(notebook.id);
-                    setNotebook(data);
-                    setSaveStatus("saved");
+                    applyServerNotebook(data);
                   }}
                 >
                   <RefreshCw className="h-4 w-4" />
@@ -1403,6 +1481,8 @@ export default function NotebookWorkspace() {
                       >
                         <CellView
                         cell={cell}
+                        notebookId={notebook.id}
+                        kernel={notebook.kernel}
                         index={index}
                         total={notebook.cells.length}
                         running={runningId === cell.id}
@@ -1491,11 +1571,11 @@ export default function NotebookWorkspace() {
       />
 
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>笔记设置</DialogTitle>
             <DialogDescription>
-              设置 Python 解释器、笔记宽度、代码与输出的字体大小、默认数据源；SQL 单元可单独选择数据源，否则使用这里的默认值。
+              设置 Python 解释器、SQL 数据源、笔记宽度、代码与输出的字体大小；SQL 单元可单独选择数据源，否则使用这里的默认值。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-1">
@@ -1511,19 +1591,57 @@ export default function NotebookWorkspace() {
                   }))
                 }
               >
-                <SelectTrigger className="h-8 w-full text-sm">
+                <SelectTrigger className="h-auto min-h-11 w-full py-1.5 [&>span]:!line-clamp-none">
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent className="max-h-64 overflow-y-auto">
-                  <SelectItem value="__default__">默认（自动探测）</SelectItem>
+                <SelectContent className="max-h-72 w-[min(90vw,600px)] overflow-y-auto">
+                  <SelectItem value="__default__" className="text-sm">默认（自动探测）</SelectItem>
                   {interpreterOptions.map((kernel) => (
-                    <SelectItem key={kernel.id} value={kernel.id} title={kernel.path}>
-                      {kernel.name}
+                    <SelectItem
+                      key={kernel.id}
+                      value={kernel.id}
+                      title={`${kernel.name} — ${kernel.path}`}
+                      className="py-2"
+                    >
+                      <div className="flex min-w-0 flex-col items-start gap-0.5">
+                        <span className="text-sm font-medium leading-tight">{kernel.name}</span>
+                        <span className="max-w-full truncate font-mono text-[11px] leading-tight text-slate-400">
+                          {kernel.path}
+                        </span>
+                      </div>
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
               <p className="text-[11px] text-slate-400">切换后下次运行启用新会话，变量不会跨解释器保留。</p>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-600">SQL 数据源</label>
+              <Select
+                value={String(settingsDraft.defaultDataSourceId)}
+                disabled={notebookLocked || settingsBusy}
+                onValueChange={(value) =>
+                  setSettingsDraft((draft) => ({
+                    ...draft,
+                    defaultDataSourceId: Number(value),
+                  }))
+                }
+              >
+                <SelectTrigger className="h-8 w-full text-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="max-h-64 overflow-y-auto">
+                  <SelectItem value="0">不指定</SelectItem>
+                  {dataSources.map((source) => (
+                    <SelectItem key={source.id} value={String(source.id)}>
+                      <span className="flex items-center gap-1.5">
+                        <DataSourceIcon type={source.type} className="size-3.5" />
+                        {source.name}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-slate-600">笔记宽度</label>
@@ -1573,34 +1691,6 @@ export default function NotebookWorkspace() {
                 </SelectContent>
               </Select>
               <p className="text-[11px] text-slate-400">应用于代码编辑区与运行输出。</p>
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-slate-600">默认数据源</label>
-              <Select
-                value={String(settingsDraft.defaultDataSourceId)}
-                disabled={notebookLocked || settingsBusy}
-                onValueChange={(value) =>
-                  setSettingsDraft((draft) => ({
-                    ...draft,
-                    defaultDataSourceId: Number(value),
-                  }))
-                }
-              >
-                <SelectTrigger className="h-8 w-full text-sm">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent className="max-h-64 overflow-y-auto">
-                  <SelectItem value="0">不指定</SelectItem>
-                  {dataSources.map((source) => (
-                    <SelectItem key={source.id} value={String(source.id)}>
-                      <span className="flex items-center gap-1.5">
-                        <DataSourceIcon type={source.type} className="size-3.5" />
-                        {source.name}
-                      </span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
             </div>
             {notebookLocked && (
               <p className="text-xs text-amber-600">项目已归档，解除归档后才能修改设置。</p>

@@ -989,9 +989,14 @@ export function NotebookAiInput({
                   <DropdownMenuItem
                     key={item.id}
                     onSelect={() => setScope(item.id)}
-                    className="flex items-center gap-1.5"
+                    className="flex items-center gap-2"
                   >
-                    {scope === item.id && <Check className="h-3.5 w-3.5 text-emerald-600" />}
+                    {/* 固定左侧勾选位，未选中时保留占位，保证各项文字左对齐 */}
+                    {scope === item.id ? (
+                      <Check className="h-4 w-4 shrink-0 text-emerald-600" />
+                    ) : (
+                      <span className="h-4 w-4 shrink-0" />
+                    )}
                     <span className={scope === item.id ? "font-medium text-slate-800" : ""}>
                       {item.label}
                     </span>

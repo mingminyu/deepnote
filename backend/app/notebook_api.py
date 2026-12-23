@@ -7,19 +7,27 @@ feature (directories, notebooks, snapshots, execution) easy to maintain.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import queue
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import StreamingResponse
 
 # Shared helpers are defined by api.py before this module is imported.
 from .api import load_visible_data_source, require
 from .db import connect, now_iso
 from .execution import (
+    _jupyter_kernelspecs,
+    _resolve_interpreter,
+    complete_python,
     discover_kernels,
     execute_python,
+    execute_python_with_stream,
     execute_sql,
     interrupt_python,
     stop_session,
@@ -35,6 +43,7 @@ from .schemas import (
     NotebookCommentWrite,
     NotebookSharesUpdate,
     PermissionRequestCreate,
+    PythonCompleteRequest,
     PythonExecRequest,
     SqlExecRequest,
 )
@@ -351,9 +360,20 @@ def _create_snapshot(
 
 def _validate_kernel(kernel: str) -> str:
     kernel = kernel.strip()
-    if kernel and kernel not in {item["id"] for item in discover_kernels()}:
-        raise HTTPException(status_code=400, detail="所选内核不可用，请重新选择")
-    return kernel
+    if not kernel:
+        return kernel
+    valid = {item["id"] for item in discover_kernels()}
+    if kernel in valid:
+        return kernel
+    # 兼容旧笔记中保存的 kernelspec 相对路径（如 "python"），解析到实际解释器。
+    if kernel in ("python", "python3"):
+        for interpreter, _ in _jupyter_kernelspecs():
+            if interpreter in valid:
+                return interpreter
+    resolved = _resolve_interpreter(kernel)
+    if resolved and resolved in valid:
+        return resolved
+    raise HTTPException(status_code=400, detail="所选内核不可用，请重新选择")
 
 
 # Static paths must be declared before /notebooks/{notebook_id}.
@@ -971,6 +991,71 @@ def run_python_cell(
         row, _ = _accessible_notebook(conn, body.notebook_id, user["id"], "read")
     try:
         return execute_python(body.notebook_id, row["kernel"] or body.kernel, body.code)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/notebooks/execute/python/stream")
+def run_python_cell_stream(
+    body: PythonExecRequest,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Execute a Python cell with real-time NDJSON stdout/stderr frames.
+
+    Frame sequence: zero or more ``{"type":"stream","name","text"}`` followed by
+    one ``{"type":"result", ...}`` (or ``{"type":"error","detail":...}``).
+    """
+    with connect() as conn:
+        row, _ = _accessible_notebook(conn, body.notebook_id, user["id"], "read")
+    notebook_id = body.notebook_id
+    kernel = row["kernel"] or body.kernel
+    code = body.code
+
+    async def generate():
+        events: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+
+        def on_stream(name: str, text: str) -> None:
+            events.put(("stream", {"type": "stream", "name": name, "text": text}))
+
+        def execute() -> None:
+            try:
+                result = execute_python_with_stream(
+                    notebook_id, kernel, code, on_stream
+                )
+                events.put(("result", {"type": "result", **result}))
+            except RuntimeError as exc:
+                events.put(("result", {"type": "error", "detail": str(exc)}))
+
+        threading.Thread(target=execute, daemon=True).start()
+        while True:
+            # 不能在 ASGI 事件循环中同步 events.get()，否则会阻塞其它请求与响应写出。
+            kind, payload = await asyncio.to_thread(events.get)
+            yield json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+            if kind == "result":
+                break
+
+    return StreamingResponse(
+        generate(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/notebooks/complete/python")
+def complete_python_cell(
+    body: PythonCompleteRequest,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Jupyter-style completions from the notebook's live Python kernel."""
+    with connect() as conn:
+        row, _ = _accessible_notebook(conn, body.notebook_id, user["id"], "read")
+    try:
+        return complete_python(
+            body.notebook_id,
+            row["kernel"] or body.kernel,
+            body.code,
+            body.cursor,
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

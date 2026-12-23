@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/select";
 import {
   getHighlightLines,
+  normalizeStreamText,
   type CellComment,
   type CellLanguage,
   type NotebookCell,
@@ -62,6 +63,8 @@ const NotebookCodeEditor = dynamic(() => import("./notebook-code-editor"), {
 
 interface CellProps {
   cell: NotebookCell;
+  notebookId?: number;
+  kernel?: string;
   index: number;
   total: number;
   running: boolean;
@@ -362,6 +365,8 @@ function InsertDivider({
 
 export function NotebookCell({
   cell,
+  notebookId = 0,
+  kernel = "",
   index,
   total,
   running,
@@ -987,6 +992,8 @@ export function NotebookCell({
                 language={cell.language}
                 editable={editing && !locked}
                 fontSize={fontSize}
+                notebookId={notebookId}
+                kernel={kernel}
                 highlightMode={
                   (cell.language === "python" || cell.language === "sql") &&
                   highlightMode
@@ -1022,7 +1029,10 @@ export function NotebookCell({
           {cell.language === "python" && cell.outputs.length > 0 && (
             <div
               className="max-h-80 overflow-auto border-t border-slate-100 bg-slate-50/70 px-3 py-2 font-mono"
-              style={{ fontSize }}
+              style={{
+                fontSize,
+                fontFamily: "Consolas, 'Courier New', monospace",
+              }}
             >
               {cell.startedAt && (
                 <div
@@ -1030,7 +1040,9 @@ export function NotebookCell({
                   style={{ fontSize: Math.max(10, fontSize - 2) }}
                 >
                   <span>运行时间 {cell.startedAt}</span>
-                  <span>时长 {formatDuration(cell.durationMs)}</span>
+                  {cell.durationMs != null && (
+                    <span>时长 {formatDuration(cell.durationMs)}</span>
+                  )}
                 </div>
               )}
               {cell.outputs.map((output, i) =>
@@ -1046,7 +1058,7 @@ export function NotebookCell({
                       output.name === "stderr" ? "text-amber-700" : "text-slate-700"
                     }`}
                   >
-                    {output.text}
+                    {output.text ? normalizeStreamText(output.text) : ""}
                   </pre>
                 )
               )}
