@@ -87,8 +87,12 @@ export interface NotebookCell {
   executionCount: number | null;
   sqlResult?: SqlResult | null;
   comments: CellComment[];
-  /** Python 单元高亮行号（点击行号切换，与 Zensical hl_lines 同款样式）。 */
+  /** Python / SQL 单元高亮行号（点击行号切换，与 Zensical hl_lines 同款样式）。 */
   highlightLines?: number[];
+  /** 单元标签，用于右侧「标签」面板筛选与快速跳转。 */
+  tags?: string[];
+  /** AI 生成的单元（含 AI 解读的 Markdown 单元、生成的 Python / SQL 单元），头部显示 AI 标识。 */
+  aiGenerated?: boolean;
   startedAt?: string;
   durationMs?: number;
 }
@@ -243,7 +247,24 @@ export function newCell(language: CellLanguage = "python"): NotebookCell {
     sqlResult: null,
     comments: [],
     highlightLines: [],
+    tags: [],
   };
+}
+
+/** 汇总笔记内所有单元标签及出现次数（按使用频次降序、名称升序）。 */
+export function collectCellTags(
+  cells: NotebookCell[]
+): { name: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const cell of cells) {
+    for (const tag of new Set(cell.tags ?? [])) {
+      const name = tag.trim();
+      if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "zh-CN"));
 }
 
 export function getTree() {

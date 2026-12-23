@@ -14,10 +14,11 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any
+from typing import Any, Iterator
 
 import httpx2
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from .api import require
@@ -309,6 +310,217 @@ def _gemini(config: AiProviderConfig, messages: list[dict[str, Any]]) -> str:
         raise HTTPException(status_code=502, detail="模型返回格式无法解析") from None
 
 
+# --------------------------------------------------------------------------- #
+# 流式对话（SSE）：上游按协议逐段输出，后端实时转发给浏览器
+# --------------------------------------------------------------------------- #
+
+def _sse_json(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _iter_sse_lines(response: httpx2.Response) -> Iterator[str]:
+    """逐行读取标准 SSE 的 data: 行。"""
+    for raw in response.iter_lines():
+        line = raw.strip()
+        if not line or line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            yield line[5:].strip()
+
+
+def _check_stream_response(response: httpx2.Response) -> None:
+    if response.status_code >= 400:
+        raise RuntimeError(_upstream_error(response.status_code, response.text).detail)
+
+
+def _iter_openai_stream(
+    config: AiProviderConfig, messages: list[dict[str, Any]]
+) -> Iterator[str]:
+    base = (config.apiBaseUrl or "").strip().rstrip("/")
+    if not base:
+        raise HTTPException(status_code=400, detail="模型管理未配置 API 地址")
+    if not config.modelId:
+        raise HTTPException(status_code=400, detail="模型管理未配置模型 ID")
+    url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if config.apiKey:
+        headers["Authorization"] = f"Bearer {config.apiKey}"
+    payload = {
+        "model": config.modelId,
+        "messages": [
+            {"role": m["role"], "content": _openai_content(m)} for m in messages
+        ],
+        "stream": True,
+    }
+    with _no_proxy_client().stream("POST", url, headers=headers, json=payload) as response:
+        _check_stream_response(response)
+        ctype = response.headers.get("content-type", "")
+        if "text/event-stream" not in ctype and "application/x-ndjson" not in ctype:
+            # 上游不支持 SSE（或返回普通 JSON）：一次性返回完整内容，保证前端仍可流式消费。
+            data = response.json()
+            try:
+                text = data["choices"][0]["message"]["content"] or ""
+            except (KeyError, IndexError, TypeError):
+                raise RuntimeError("模型返回格式无法解析") from None
+            if text:
+                yield text
+            return
+        for data in _iter_sse_lines(response):
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(obj, dict) and obj.get("error"):
+                err = obj["error"]
+                raise RuntimeError(
+                    str(err.get("message") if isinstance(err, dict) else err)
+                )
+            try:
+                choice = obj["choices"][0]
+                delta = choice.get("delta") or {}
+                text = delta.get("content")
+                if text is None:
+                    text = choice.get("text")
+            except (KeyError, IndexError, TypeError, AttributeError):
+                continue
+            if text:
+                yield text
+
+
+def _iter_anthropic_stream(
+    config: AiProviderConfig, messages: list[dict[str, Any]]
+) -> Iterator[str]:
+    base = (config.apiBaseUrl or "").strip().rstrip("/")
+    if not base:
+        base = "https://api.anthropic.com/v1"
+    if not config.modelId:
+        raise HTTPException(status_code=400, detail="模型管理未配置模型 ID")
+    if base.endswith("/messages"):
+        url = base
+    elif base.endswith("/v1"):
+        url = f"{base}/messages"
+    else:
+        url = f"{base}/v1/messages"
+    system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+    chat = [m for m in messages if m["role"] != "system"]
+    headers = {
+        "Content-Type": "application/json",
+        "x-api-key": config.apiKey,
+        "anthropic-version": "2023-06-01",
+    }
+    if config.apiKey:
+        headers["Authorization"] = f"Bearer {config.apiKey}"
+    payload: dict[str, Any] = {
+        "model": config.modelId,
+        "messages": [
+            {"role": m["role"], "content": _anthropic_content(m)} for m in chat
+        ],
+        "max_tokens": 4096,
+        "stream": True,
+    }
+    if system:
+        payload["system"] = system
+    with _no_proxy_client().stream("POST", url, headers=headers, json=payload) as response:
+        _check_stream_response(response)
+        ctype = response.headers.get("content-type", "")
+        if "text/event-stream" not in ctype:
+            data = response.json()
+            text = "".join(
+                block.get("text", "")
+                for block in data.get("content", [])
+                if block.get("type") == "text"
+            )
+            if text:
+                yield text
+            return
+        for data in _iter_sse_lines(response):
+            try:
+                obj = json.loads(data)
+            except (ValueError, TypeError):
+                continue
+            kind = obj.get("type")
+            if kind == "error":
+                err = obj.get("error") or {}
+                raise RuntimeError(str(err.get("message") if isinstance(err, dict) else err))
+            if kind == "content_block_delta":
+                delta = obj.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    yield delta["text"]
+            elif kind == "message_delta":
+                # 部分网关在 message_delta 中附带尾部文本
+                delta = obj.get("delta") or {}
+                if delta.get("text"):
+                    yield delta["text"]
+
+
+def _iter_gemini_stream(
+    config: AiProviderConfig, messages: list[dict[str, Any]]
+) -> Iterator[str]:
+    base = (config.apiBaseUrl or "").strip().rstrip("/")
+    if not base:
+        base = "https://generativelanguage.googleapis.com/v1beta"
+    if not config.modelId:
+        raise HTTPException(status_code=400, detail="模型管理未配置模型 ID")
+    model = config.modelId
+    if "/models/" in base:
+        url = f"{base}:streamGenerateContent?alt=sse"
+    else:
+        url = f"{base}/models/{model}:streamGenerateContent?alt=sse"
+    system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+    contents = []
+    for m in messages:
+        if m["role"] == "system":
+            continue
+        role = "model" if m["role"] == "assistant" else "user"
+        contents.append({"role": role, "parts": _gemini_parts(m)})
+    payload: dict[str, Any] = {"contents": contents}
+    if system:
+        payload["systemInstruction"] = {"parts": [{"text": system}]}
+    params = {"key": config.apiKey} if config.apiKey else None
+    with _no_proxy_client().stream("POST", url, params=params, json=payload) as response:
+        _check_stream_response(response)
+        ctype = response.headers.get("content-type", "")
+        if "text/event-stream" not in ctype:
+            data = response.json()
+            text = "".join(
+                part.get("text", "")
+                for candidate in data.get("candidates", [])
+                for part in candidate.get("content", {}).get("parts", [])
+            )
+            if text:
+                yield text
+            return
+        for data in _iter_sse_lines(response):
+            try:
+                obj = json.loads(data)
+            except (ValueError, TypeError):
+                continue
+            if obj.get("error"):
+                raise RuntimeError(str(obj["error"].get("message") or obj["error"]))
+            text = "".join(
+                part.get("text", "")
+                for candidate in obj.get("candidates", [])
+                for part in candidate.get("content", {}).get("parts", [])
+            )
+            if text:
+                yield text
+
+
+def _iter_reply_stream(
+    config: AiProviderConfig, messages: list[dict[str, Any]]
+) -> Iterator[str]:
+    protocol = (config.protocol or "openai-chat").strip().lower()
+    if protocol in ("openai-chat", "openai", "chat"):
+        return _iter_openai_stream(config, messages)
+    if protocol == "anthropic":
+        return _iter_anthropic_stream(config, messages)
+    if protocol in ("gemini", "google-gemini"):
+        return _iter_gemini_stream(config, messages)
+    raise HTTPException(status_code=400, detail=f"不支持的 API 协议：{config.protocol}")
+
+
 class AiModelItem(BaseModel):
     id: str
     name: str = ""
@@ -409,11 +621,7 @@ def ai_models(
     return AiModelsResponse(models=_list_models(payload))
 
 
-@router.post("/ai/chat", response_model=AiChatResponse)
-def ai_chat(
-    payload: AiChatRequest,
-    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
-) -> AiChatResponse:
+def _build_messages(payload: AiChatRequest) -> tuple[AiProviderConfig, list[dict[str, Any]]]:
     config = payload.provider
     messages = [
         {"role": m.role, "content": m.content, "images": m.images}
@@ -423,6 +631,15 @@ def ai_chat(
         0,
         {"role": "system", "content": _system_prompt(payload.language, payload.currentCode)},
     )
+    return config, messages
+
+
+@router.post("/ai/chat", response_model=AiChatResponse)
+def ai_chat(
+    payload: AiChatRequest,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+) -> AiChatResponse:
+    config, messages = _build_messages(payload)
     protocol = (config.protocol or "openai-chat").strip().lower()
     if protocol in ("openai-chat", "openai", "chat"):
         reply = _openai_chat(config, messages)
@@ -435,4 +652,67 @@ def ai_chat(
     code, code_language = _extract_code(reply)
     return AiChatResponse(
         reply=reply, code=code, codeLanguage=code_language, model=config.modelId
+    )
+
+
+@router.post("/ai/chat/stream")
+def ai_chat_stream(
+    payload: AiChatRequest,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+) -> StreamingResponse:
+    """流式返回模型回复：实时下发 delta 事件，结束时下发 done（含解析出的代码块）。"""
+    config, messages = _build_messages(payload)
+    # 先做配置校验，参数错误直接返回 400，不建立 SSE 连接。
+    protocol = (config.protocol or "openai-chat").strip().lower()
+    if protocol not in ("openai-chat", "openai", "chat", "anthropic", "gemini", "google-gemini"):
+        raise HTTPException(status_code=400, detail=f"不支持的 API 协议：{config.protocol}")
+    if not (config.apiBaseUrl or "").strip() and protocol != "anthropic" and not protocol.startswith("gemini"):
+        raise HTTPException(status_code=400, detail="模型管理未配置 API 地址")
+    if not config.modelId:
+        raise HTTPException(status_code=400, detail="模型管理未配置模型 ID")
+
+    def generate() -> Iterator[str]:
+        parts: list[str] = []
+        try:
+            for delta in _iter_reply_stream(config, messages):
+                if not delta:
+                    continue
+                parts.append(delta)
+                yield _sse_json("delta", {"text": delta})
+        except HTTPException as exc:
+            yield _sse_json("error", {"message": str(exc.detail)})
+            return
+        except httpx2.HTTPError as exc:
+            yield _sse_json(
+                "error",
+                {
+                    "message": (
+                        f"无法连接模型 API：{exc}；"
+                        "请确认地址正确、服务已启动，且该地址可被服务端直接访问"
+                    )
+                },
+            )
+            return
+        except Exception as exc:
+            yield _sse_json("error", {"message": str(exc) or exc.__class__.__name__})
+            return
+        reply = "".join(parts)
+        code, code_language = _extract_code(reply)
+        yield _sse_json(
+            "done",
+            {
+                "reply": reply,
+                "code": code,
+                "codeLanguage": code_language,
+                "model": config.modelId,
+            },
+        )
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream; charset=utf-8",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
     )

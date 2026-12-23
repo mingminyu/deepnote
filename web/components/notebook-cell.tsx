@@ -18,8 +18,11 @@ import {
   Pencil,
   Play,
   Plus,
+  Sparkles,
   Square,
+  Tag,
   Trash2,
+  X,
 } from "lucide-react";
 
 import { DataSourceIcon } from "@/components/data-source-icon";
@@ -73,6 +76,13 @@ interface CellProps {
   readOnlyReason?: string;
   /** 从标题栏「语法」弹窗插入示例后，通知目标 Markdown 单元切到预览。 */
   previewToken?: number;
+  /** 文档级 TOC 启用时关闭单元格内 TOC，并使用稳定标题 ID 供跳转命中。 */
+  toc?: boolean;
+  headingPrefix?: string;
+  /** 笔记内已有标签，供单元标签选择器快速复用。 */
+  availableTags?: string[];
+  /** 从右侧标签面板跳转命中时短暂高亮。 */
+  flash?: boolean;
   onChange: (patch: Partial<NotebookCell>) => void;
   onInsert: (index: number) => void;
   onDelete: (index: number) => void;
@@ -362,6 +372,10 @@ export function NotebookCell({
   locked = false,
   readOnlyReason = "项目已归档",
   previewToken = 0,
+  toc = true,
+  headingPrefix,
+  availableTags = [],
+  flash = false,
   onChange,
   onInsert,
   onDelete,
@@ -384,8 +398,13 @@ export function NotebookCell({
     cell.source.trim() ? "preview" : "edit"
   );
   const [highlightMode, setHighlightMode] = React.useState(false);
+  const [tagOpen, setTagOpen] = React.useState(false);
+  const [tagDraft, setTagDraft] = React.useState("");
+  const [sqlSettingsOpen, setSqlSettingsOpen] = React.useState(false);
   const panelRef = React.useRef<HTMLDivElement | null>(null);
   const commentBtnRef = React.useRef<HTMLButtonElement | null>(null);
+  const tagWrapRef = React.useRef<HTMLDivElement | null>(null);
+  const sqlSettingsRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
     if (!previewToken) return;
@@ -403,6 +422,42 @@ export function NotebookCell({
     document.addEventListener("mousedown", onMouseDown);
     return () => document.removeEventListener("mousedown", onMouseDown);
   }, [commentsOpen]);
+
+  React.useEffect(() => {
+    if (!tagOpen) return;
+    function onMouseDown(event: MouseEvent) {
+      if (tagWrapRef.current?.contains(event.target as Node)) return;
+      setTagOpen(false);
+    }
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [tagOpen]);
+
+  React.useEffect(() => {
+    if (!sqlSettingsOpen) return;
+    function onMouseDown(event: MouseEvent) {
+      const target = event.target as HTMLElement;
+      if (sqlSettingsRef.current?.contains(target)) return;
+      // Select 下拉内容通过 Radix Portal 渲染在弹层之外，不应误关闭设置面板
+      if (target.closest("[data-radix-popper-content-wrapper]")) return;
+      setSqlSettingsOpen(false);
+    }
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [sqlSettingsOpen]);
+
+  const cellTags = cell.tags ?? [];
+
+  function addTag(raw: string) {
+    const clean = raw.trim().replace(/^#+/, "").slice(0, 24);
+    if (!clean || cellTags.includes(clean) || locked) return;
+    onChange({ tags: [...cellTags, clean] });
+  }
+
+  function removeTag(tag: string) {
+    if (locked) return;
+    onChange({ tags: cellTags.filter((item) => item !== tag) });
+  }
 
   function handleDragStart(event: React.DragEvent) {
     event.dataTransfer.setData(DRAG_MIME, String(index));
@@ -447,7 +502,9 @@ export function NotebookCell({
 
   const toolbarVisible =
     "opacity-0 group-hover:opacity-100 focus-within:opacity-100" +
-    (running || queued || dragging || commentsOpen || moreOpen ? " !opacity-100" : "");
+    (running || queued || dragging || commentsOpen || moreOpen || tagOpen
+      ? " !opacity-100"
+      : "");
 
   return (
     <div
@@ -620,9 +677,75 @@ export function NotebookCell({
         </div>
 
         {/* 单元主体 */}
-        <div className="rounded-lg border border-slate-200 bg-white shadow-sm transition-colors focus-within:border-emerald-300">
+        <div
+          className={`rounded-lg border border-slate-200 bg-white shadow-sm transition-colors focus-within:border-emerald-300${
+            flash ? " ring-2 ring-emerald-400 ring-offset-2" : ""
+          }`}
+        >
           <div className="flex items-center gap-2 px-3 py-1.5">
-            <LanguageIcon language={cell.language} />
+            {cell.language === "sql" ? (
+              <div ref={sqlSettingsRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  disabled={locked}
+                  className={`relative flex h-7 w-7 items-center justify-center rounded transition-colors hover:bg-slate-100 disabled:cursor-not-allowed ${
+                    sqlSettingsOpen ? "bg-slate-100" : ""
+                  }`}
+                  title="SQL 单元设置：数据源与行数限制"
+                  aria-label="SQL 单元设置"
+                  onClick={() => setSqlSettingsOpen((value) => !value)}
+                >
+                  <LanguageIcon language="sql" />
+                  {(!!cell.dataSourceId || cell.unlimitedRows) && (
+                    <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-emerald-500 ring-1 ring-white" />
+                  )}
+                </button>
+                {sqlSettingsOpen && !locked && (
+                  <div
+                    className="absolute left-0 top-8 z-50 w-64 rounded-lg border border-slate-200 bg-white p-3 shadow-lg"
+                    onClick={(event) => event.stopPropagation()}
+                  >
+                    <div className="mb-1.5 text-xs font-medium text-slate-700">数据源</div>
+                    <Select
+                      value={cell.dataSourceId ? String(cell.dataSourceId) : "0"}
+                      onValueChange={(value) => onChange({ dataSourceId: Number(value) })}
+                    >
+                      <SelectTrigger className="h-8 w-full border-slate-200 text-xs">
+                        <SelectValue placeholder="选择数据源" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="0">默认数据源</SelectItem>
+                        {dataSources.map((source) => (
+                          <SelectItem key={source.id} value={String(source.id)}>
+                            <span className="flex items-center gap-1.5">
+                              <DataSourceIcon type={source.type} className="size-3.5" />
+                              <span>{source.name}</span>
+                            </span>
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-slate-700">解除行数限制</div>
+                        <div className="text-[10px] leading-4 text-slate-400">
+                          关闭时未写 LIMIT 会自动追加 LIMIT 500
+                        </div>
+                      </div>
+                      <Switch
+                        checked={cell.unlimitedRows === true}
+                        aria-label="解除行数限制"
+                        onCheckedChange={(checked) =>
+                          onChange({ unlimitedRows: checked })
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <LanguageIcon language={cell.language} />
+            )}
             <Select
               value={cell.language}
               disabled={locked}
@@ -643,7 +766,121 @@ export function NotebookCell({
                 <SelectItem value="markdown">Markdown</SelectItem>
               </SelectContent>
             </Select>
-            {cell.language === "python" && (
+            {cell.aiGenerated && (
+              <span
+                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded-full border border-violet-200 bg-violet-50 px-1.5 text-[10px] font-medium text-violet-700"
+                title="AI 生成内容 / AI 解读"
+              >
+                <Sparkles className="size-2.5" /> AI
+              </span>
+            )}
+            <div ref={tagWrapRef} className="relative shrink-0">
+              <Button
+                variant="ghost"
+                size="icon"
+                className={`h-7 w-7 ${
+                  cellTags.length > 0
+                    ? "text-emerald-600 hover:bg-emerald-50"
+                    : "text-slate-500 hover:bg-slate-100"
+                }`}
+                title={cellTags.length > 0 ? `单元标签：${cellTags.join("、")}` : "添加单元标签"}
+                aria-label="单元标签"
+                disabled={locked}
+                onClick={() => setTagOpen((value) => !value)}
+              >
+                <Tag className="size-3.5" />
+                {cellTags.length > 0 && (
+                  <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-emerald-600 px-0.5 text-[9px] font-semibold text-white">
+                    {cellTags.length}
+                  </span>
+                )}
+              </Button>
+              {tagOpen && !locked && (
+                <div
+                  className="absolute left-0 top-8 z-50 w-60 rounded-lg border border-slate-200 bg-white p-2 shadow-lg"
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  <div className="flex items-center gap-1">
+                    <input
+                      autoFocus
+                      value={tagDraft}
+                      onChange={(event) => setTagDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          addTag(tagDraft);
+                          setTagDraft("");
+                        } else if (event.key === "Escape") {
+                          setTagOpen(false);
+                        }
+                      }}
+                      placeholder="输入标签后回车"
+                      aria-label="输入标签"
+                      className="h-7 min-w-0 flex-1 rounded border border-slate-200 px-2 text-xs outline-none focus:border-emerald-400"
+                    />
+                    <button
+                      type="button"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                      title="添加标签"
+                      onClick={() => {
+                        addTag(tagDraft);
+                        setTagDraft("");
+                      }}
+                    >
+                      <Plus className="size-3.5" />
+                    </button>
+                  </div>
+                  {cellTags.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {cellTags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-700"
+                        >
+                          #{tag}
+                          <button
+                            type="button"
+                            title={`移除 ${tag}`}
+                            onClick={() => removeTag(tag)}
+                          >
+                            <X className="size-2.5" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {availableTags.filter(
+                    (name) =>
+                      !cellTags.includes(name) &&
+                      name.toLowerCase().includes(tagDraft.trim().toLowerCase())
+                  ).length > 0 && (
+                    <div className="mt-2 border-t border-slate-100 pt-1.5">
+                      <div className="mb-1 text-[10px] text-slate-400">已有标签</div>
+                      <div className="flex flex-wrap gap-1">
+                        {availableTags
+                          .filter(
+                            (name) =>
+                              !cellTags.includes(name) &&
+                              name.toLowerCase().includes(tagDraft.trim().toLowerCase())
+                          )
+                          .slice(0, 12)
+                          .map((name) => (
+                            <button
+                              key={name}
+                              type="button"
+                              className="rounded-full border border-slate-200 px-2 py-0.5 text-[11px] text-slate-600 hover:border-emerald-300 hover:text-emerald-700"
+                              onClick={() => addTag(name)}
+                            >
+                              + #{name}
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+            {(cell.language === "python" || cell.language === "sql") && (
               <Button
                 variant="ghost"
                 size="icon"
@@ -687,45 +924,38 @@ export function NotebookCell({
                 </div>
               </div>
             )}
-            {cell.language === "sql" && (
-              <Select
-                value={cell.dataSourceId ? String(cell.dataSourceId) : "0"}
-                disabled={locked}
-                onValueChange={(value) => onChange({ dataSourceId: Number(value) })}
-              >
-                <SelectTrigger className="h-7 w-[170px] border-slate-200 text-xs">
-                  <SelectValue placeholder="选择数据源" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="0">默认数据源</SelectItem>
-                  {dataSources.map((source) => (
-                    <SelectItem key={source.id} value={String(source.id)}>
-                      <span className="flex items-center gap-1.5">
-                        <DataSourceIcon type={source.type} className="size-3.5" />
-                        <span>{source.name}</span>
-                      </span>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-            {cell.language === "sql" && (
-              <label
-                className="ml-auto flex shrink-0 items-center gap-1.5 text-[11px] text-slate-500"
-                title="关闭时，SQL 未写 LIMIT 会自动追加 LIMIT 500；开启后不再自动限制行数"
-              >
-                <Switch
-                  checked={cell.unlimitedRows === true}
-                  disabled={locked}
-                  aria-label="解除行数限制"
-                  onCheckedChange={(checked) =>
-                    onChange({ unlimitedRows: checked })
-                  }
-                />
-                解除行数限制
-              </label>
-            )}
           </div>
+
+          {(cellTags.length > 0 || (!locked && tagOpen)) && (
+            <div className="flex flex-wrap items-center gap-1 border-t border-slate-100 bg-slate-50/60 px-3 py-1.5">
+              {cellTags.map((tag) => (
+                <span
+                  key={tag}
+                  className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-700"
+                >
+                  #{tag}
+                  {!locked && (
+                    <button
+                      type="button"
+                      title={`移除标签 ${tag}`}
+                      onClick={() => removeTag(tag)}
+                    >
+                      <X className="size-2.5" />
+                    </button>
+                  )}
+                </span>
+              ))}
+              {!locked && (
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-0.5 rounded-full border border-dashed border-slate-300 px-2 py-0.5 text-[11px] text-slate-500 hover:border-emerald-400 hover:text-emerald-700"
+                  onClick={() => setTagOpen(true)}
+                >
+                  <Plus className="size-2.5" /> 标签
+                </button>
+              )}
+            </div>
+          )}
 
           {cell.language === "markdown" && markdownMode === "preview" ? (
             <div
@@ -738,6 +968,8 @@ export function NotebookCell({
             >
               <ZensicalMarkdown
                 source={cell.source}
+                toc={toc}
+                headingPrefix={headingPrefix}
                 onSourceChange={
                   locked ? undefined : (next) => onChange({ source: next })
                 }
@@ -755,7 +987,10 @@ export function NotebookCell({
                 language={cell.language}
                 editable={editing && !locked}
                 fontSize={fontSize}
-                highlightMode={cell.language === "python" && highlightMode}
+                highlightMode={
+                  (cell.language === "python" || cell.language === "sql") &&
+                  highlightMode
+                }
                 highlightLines={highlightLines}
                 onLineNumberClick={handleLineNumberClick}
                 readOnlyMessage={`${readOnlyReason}，无法编辑`}

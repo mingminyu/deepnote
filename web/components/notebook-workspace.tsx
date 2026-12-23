@@ -36,6 +36,7 @@ import { useSession } from "@/lib/auth";
 import type { DataSourceOption } from "@/lib/data-sources";
 import * as notebooksApi from "@/lib/notebooks";
 import {
+  collectCellTags,
   DEFAULT_NOTEBOOK_FONT_SIZE,
   NOTEBOOK_FONT_SIZES,
   errMsg,
@@ -52,6 +53,8 @@ import {
   type TreePayload,
 } from "@/lib/notebooks";
 import { NotebookAiInput } from "@/components/notebook-ai-input";
+import { parseAiReplyBlocks, type AiStreamEvent } from "@/lib/ai";
+import { NotebookTagsPanel } from "@/components/notebook-tags-panel";
 import { NotebookCell as CellView } from "@/components/notebook-cell";
 import { NotebookShareDialog } from "@/components/notebook-share-dialog";
 import { NotebookSidebar } from "@/components/notebook-sidebar";
@@ -59,6 +62,8 @@ import { NotebookTabs, type OpenTab } from "@/components/notebook-tabs";
 import { useConfirm } from "@/components/confirm-dialog";
 import { DataSourceIcon } from "@/components/data-source-icon";
 import { ZensicalSyntaxDialog } from "@/components/zensical-syntax-dialog";
+import { useTocPreferences, ZensicalToc } from "@/components/zensical-toc";
+import { collectDocumentToc, headingPrefixForCell } from "@/components/zensical-markdown";
 
 const DEFAULT_TREE: TreePayload = { dirs: [], notebooks: [] };
 
@@ -96,6 +101,8 @@ export default function NotebookWorkspace() {
   const [focusedCellId, setFocusedCellId] = React.useState<string | null>(null);
   /** 递增令牌：通知底部 AI 输入框聚焦文本框。 */
   const [aiFocusToken, setAiFocusToken] = React.useState(0);
+  /** 流式 AI 回复当前写入的临时 Markdown 单元 id。 */
+  const aiStreamCellIdRef = React.useRef<string | null>(null);
   const [openTabs, setOpenTabs] = React.useState<OpenTab[]>(() => {
     if (typeof window === "undefined") return [];
     try {
@@ -173,6 +180,25 @@ export default function NotebookWorkspace() {
     setTitleEditing(true);
   }
 
+  const docScrollRef = React.useRef<HTMLDivElement>(null);
+  const documentToc = React.useMemo(
+    () => collectDocumentToc(notebook?.cells ?? []),
+    [notebook?.cells]
+  );
+  const cellTags = React.useMemo(
+    () => collectCellTags(notebook?.cells ?? []).map((item) => item.name),
+    [notebook?.cells]
+  );
+  const [flashCellId, setFlashCellId] = React.useState<string | null>(null);
+  const {
+    mode: tocMode,
+    open: tocOpen,
+    suppressHover: tocSuppressHover,
+    setMode: setTocMode,
+    setOpen: setTocOpen,
+    collapse: collapseToc,
+    clearSuppressHover: clearTocSuppressHover,
+  } = useTocPreferences();
   const notebookRef = React.useRef<NotebookDetail | null>(notebook);
   const statusRef = React.useRef(saveStatus);
   const saveChainRef = React.useRef<Promise<unknown>>(Promise.resolve());
@@ -623,6 +649,17 @@ export default function NotebookWorkspace() {
     }));
   }
 
+  /** 从右侧「标签」面板快速跳转到指定单元并短暂高亮。 */
+  function jumpToCell(cellId: string) {
+    const el = document.getElementById(`nb-cell-${cellId}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    setFlashCellId(cellId);
+    window.setTimeout(() => {
+      setFlashCellId((prev) => (prev === cellId ? null : prev));
+    }, 1600);
+  }
+
   /** AI 代码写入目标：最近聚焦的代码单元，否则第一个 Python / SQL 单元（跳过 Markdown）。 */
   function aiTargetCell(): NotebookCell | undefined {
     if (!notebook || notebook.cells.length === 0) return undefined;
@@ -633,36 +670,71 @@ export default function NotebookWorkspace() {
     );
   }
 
-  /** 把 AI 生成的代码写入目标单元。 */
-  function applyAiCode(code: string) {
-    const target = aiTargetCell();
-    if (!target) {
-      toast.error("当前笔记没有可写入的代码单元");
+  /**
+   * AI 流式回复直接落入笔记本：先创建带 AI 标识的 Markdown 承载单元实时显示增量，
+   * 结束后按代码块拆分为 Markdown（AI 解读）/ Python / SQL 单元，SQL 单元自动执行。
+   */
+  function handleAiStreamEvent(event: AiStreamEvent) {
+    if (event.type === "start") {
+      const cell: NotebookCell = {
+        ...notebooksApi.newCell("markdown"),
+        source: "",
+        aiGenerated: true,
+      };
+      aiStreamCellIdRef.current = cell.id;
+      flushSync(() => {
+        mutate((current) => ({ ...current, cells: [...current.cells, cell] }));
+      });
       return;
     }
-    patchCell(target.id, { source: code });
-    setFocusedCellId(target.id);
-    toast.success("代码已写入当前单元");
-  }
-
-  /**
-   * AI 交互返回 SQL：自动在目标单元后新建一个 SQL 单元并写入 SQL。
-   * 数据源保持「默认数据源」（dataSourceId=0，动态跟随笔记设置）；
-   * 笔记已配置默认数据源时直接入队执行，未配置则由执行流程提示先选择数据源。
-   * 返回是否已按默认数据源自动执行，供 AI 气泡展示对应提示。
-   */
-  function runAiSql(code: string): boolean {
-    const executed = Boolean(notebookRef.current?.defaultDataSourceId);
-    const cell: NotebookCell = { ...notebooksApi.newCell("sql"), source: code };
-    // 用 flushSync 同步提交：notebookRef 在本次调用内立即包含新单元，
-    // 避免依赖定时器等待渲染导致的执行竞态（后台标签页下定时器会被节流）。
-    // AI 生成的 SQL 单元固定追加到笔记本末尾。
+    if (event.type === "delta") {
+      const id = aiStreamCellIdRef.current;
+      if (!id) return;
+      patchCellSilent(id, (cell) => ({ ...cell, source: cell.source + event.text }));
+      return;
+    }
+    const id = aiStreamCellIdRef.current;
+    aiStreamCellIdRef.current = null;
+    if (!id) return;
+    if (event.type === "cancel") {
+      // 空承载单元移除；已有部分内容则保留为 AI Markdown 单元。
+      mutate((current) => ({
+        ...current,
+        cells: current.cells.filter(
+          (cell) => cell.id !== id || cell.source.trim().length > 0
+        ),
+      }));
+      return;
+    }
+    const segments = parseAiReplyBlocks(event.reply);
+    if (segments.length === 0) {
+      mutate((current) => ({
+        ...current,
+        cells: current.cells.filter((cell) => cell.id !== id),
+      }));
+      return;
+    }
+    const finalCells: NotebookCell[] = segments.map((segment) => ({
+      ...notebooksApi.newCell(
+        segment.type === "markdown" ? "markdown" : segment.language
+      ),
+      source: segment.type === "markdown" ? segment.text : segment.code,
+      aiGenerated: true,
+    }));
     flushSync(() => {
-      mutate((current) => ({ ...current, cells: [...current.cells, cell] }));
-      setFocusedCellId(cell.id);
+      mutate((current) => {
+        const index = current.cells.findIndex((cell) => cell.id === id);
+        const cells = [...current.cells];
+        if (index >= 0) cells.splice(index, 1, ...finalCells);
+        else cells.push(...finalCells);
+        return { ...current, cells };
+      });
+      const sqlCells = finalCells.filter((cell) => cell.language === "sql");
+      if (sqlCells.length > 0) setFocusedCellId(sqlCells[0].id);
     });
-    runCell(cell.id);
-    return executed;
+    for (const cell of finalCells) {
+      if (cell.language === "sql") runCell(cell.id);
+    }
   }
 
   /** 评论由服务端写入，基于最新本地状态同步且不改变保存状态。 */
@@ -1237,12 +1309,13 @@ export default function NotebookWorkspace() {
               <div className="ml-auto flex items-center gap-0.5">
                 <Button
                   variant="ghost"
-                  size="sm"
-                  className="h-7 gap-1 px-2 text-xs text-slate-500 hover:text-slate-700"
+                  size="icon"
+                  className="h-7 w-7 text-slate-500"
                   title="Zensical Markdown 语法速查"
+                  aria-label="Zensical Markdown 语法速查"
                   onClick={() => setSyntaxOpen(true)}
                 >
-                  <BookOpen className="h-4 w-4" /> 语法
+                  <BookOpen className="h-4 w-4" />
                 </Button>
                 {notebook.isOwner !== false && (
                   <Button
@@ -1315,56 +1388,91 @@ export default function NotebookWorkspace() {
               </div>
             </div>
 
-            <div className="flex min-h-0 flex-1 flex-col">
-              <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/50 px-6 py-3">
-                <div className={`mx-auto ${widthClass}`}>
-                  {notebook.cells.map((cell, index) => (
-                    <CellView
-                      key={cell.id}
-                      cell={cell}
-                      index={index}
-                      total={notebook.cells.length}
-                      running={runningId === cell.id}
-                      queued={queuedIds.includes(cell.id)}
-                      dataSources={dataSources}
-                      fontSize={notebook.fontSize}
-                      currentUser={user?.name || user?.username || "我"}
-                      locked={notebookReadOnly}
-                      readOnlyReason={readOnlyReason}
-                      previewToken={
-                        markdownPreviewTarget?.id === cell.id
-                          ? markdownPreviewTarget.token
-                          : 0
-                      }
-                      onChange={(patch) => patchCell(cell.id, patch)}
-                      onInsert={insertCell}
-                      onDelete={removeCell}
-                      onDuplicate={duplicateCell}
-                      onReorder={reorderCell}
-                      onRun={() => runCell(cell.id)}
-                      onStop={() => void stopCell(cell.id)}
-                      onAi={openAiAssistant}
-                      onFocus={() => setFocusedCellId(cell.id)}
-                      onAddComment={(content) => addComment(cell.id, content)}
-                      onUpdateComment={(commentId, content) =>
-                        updateComment(cell.id, commentId, content)
-                      }
-                      onDeleteComment={(commentId) => deleteComment(cell.id, commentId)}
+            <div className="zm-toc-host flex min-h-0 flex-1">
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                <div
+                  ref={docScrollRef}
+                  className="min-h-0 flex-1 overflow-y-auto bg-slate-50/50 px-6 py-3"
+                >
+                  <div className={`mx-auto ${widthClass}`}>
+                    {notebook.cells.map((cell, index) => (
+                      <div
+                        key={cell.id}
+                        id={`nb-cell-${cell.id}`}
+                        className="scroll-mt-4"
+                      >
+                        <CellView
+                        cell={cell}
+                        index={index}
+                        total={notebook.cells.length}
+                        running={runningId === cell.id}
+                        queued={queuedIds.includes(cell.id)}
+                        dataSources={dataSources}
+                        fontSize={notebook.fontSize}
+                        currentUser={user?.name || user?.username || "我"}
+                        locked={notebookReadOnly}
+                        readOnlyReason={readOnlyReason}
+                        previewToken={
+                          markdownPreviewTarget?.id === cell.id
+                            ? markdownPreviewTarget.token
+                            : 0
+                        }
+                        toc={false}
+                        headingPrefix={headingPrefixForCell(cell.id)}
+                        availableTags={cellTags}
+                        flash={flashCellId === cell.id}
+                        onChange={(patch) => patchCell(cell.id, patch)}
+                        onInsert={insertCell}
+                        onDelete={removeCell}
+                        onDuplicate={duplicateCell}
+                        onReorder={reorderCell}
+                        onRun={() => runCell(cell.id)}
+                        onStop={() => void stopCell(cell.id)}
+                        onAi={openAiAssistant}
+                        onFocus={() => setFocusedCellId(cell.id)}
+                        onAddComment={(content) => addComment(cell.id, content)}
+                        onUpdateComment={(commentId, content) =>
+                          updateComment(cell.id, commentId, content)
+                        }
+                        onDeleteComment={(commentId) => deleteComment(cell.id, commentId)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="shrink-0 bg-white px-6 pb-3 pt-2">
+                  <div className={`mx-auto ${widthClass}`}>
+                    <NotebookAiInput
+                      currentCode={aiTargetCell()?.source ?? ""}
+                      language={aiTargetCell()?.language === "sql" ? "sql" : "python"}
+                      focusToken={aiFocusToken}
+                      onAiStreamEvent={handleAiStreamEvent}
                     />
-                  ))}
+                  </div>
                 </div>
               </div>
-              <div className="shrink-0 bg-white px-6 pb-3 pt-2">
-                <div className={`mx-auto ${widthClass}`}>
-                  <NotebookAiInput
-                    currentCode={aiTargetCell()?.source ?? ""}
-                    language={aiTargetCell()?.language === "sql" ? "sql" : "python"}
-                    onApplyCode={applyAiCode}
-                    onAutoRunSql={runAiSql}
-                    focusToken={aiFocusToken}
+              {(documentToc.length > 0 || cellTags.length > 0) && (
+                <div className="hidden shrink-0 sm:block">
+                  <ZensicalToc
+                    entries={documentToc}
+                    scrollRef={docScrollRef}
+                    docMode
+                    mode={tocMode}
+                    open={tocOpen}
+                    suppressHover={tocSuppressHover}
+                    onModeChange={setTocMode}
+                    onOpenChange={setTocOpen}
+                    onCollapse={collapseToc}
+                    onClearSuppressHover={clearTocSuppressHover}
+                    footer={
+                      <NotebookTagsPanel
+                        cells={notebook.cells}
+                        onJump={jumpToCell}
+                      />
+                    }
                   />
                 </div>
-              </div>
+              )}
             </div>
           </>
         ) : (

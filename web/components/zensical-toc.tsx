@@ -1,7 +1,72 @@
 "use client";
 
 import * as React from "react";
-import { ChevronDown, ChevronRight, ListTree } from "lucide-react";
+import { ChevronDown, ChevronRight, EyeOff, ListTree, Pin, PinOff } from "lucide-react";
+
+/** 文档级目录显示模式：hover = 默认收起、悬浮/点击右侧触发条展开；pinned = 固定占位常显。 */
+export type TocMode = "hover" | "pinned";
+
+const TOC_MODE_KEY = "deepnote.toc.mode";
+
+/** 目录显示偏好：模式持久化到 localStorage，展开/收起状态供工具栏与侧栏共用。 */
+export function useTocPreferences() {
+  const [mode, setModeState] = React.useState<TocMode>("hover");
+  /** 点击「目录」触发条后保持展开（悬浮模式）。 */
+  const [open, setOpenState] = React.useState(false);
+  /** 收起后抑制悬浮，直到鼠标离开目录区域再重新允许悬浮。 */
+  const [suppressHover, setSuppressHover] = React.useState(false);
+
+  React.useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(TOC_MODE_KEY);
+      if (stored === "pinned" || stored === "hover") setModeState(stored);
+    } catch {
+      // localStorage 不可用时保持默认
+    }
+  }, []);
+
+  const setMode = React.useCallback((next: TocMode) => {
+    setModeState(next);
+    try {
+      window.localStorage.setItem(TOC_MODE_KEY, next);
+    } catch {
+      // 忽略存储异常
+    }
+    if (next === "hover") {
+      setOpenState(false);
+      setSuppressHover(true);
+    }
+  }, []);
+
+  const setOpen = React.useCallback((next: boolean) => {
+    setOpenState(next);
+    if (next) setSuppressHover(false);
+  }, []);
+
+  /** 收起目录：回到悬浮模式并折叠为右侧触发条，保留触发条不消失。 */
+  const collapse = React.useCallback(() => {
+    setModeState("hover");
+    setOpenState(false);
+    setSuppressHover(true);
+    try {
+      window.localStorage.setItem(TOC_MODE_KEY, "hover");
+    } catch {
+      // 忽略存储异常
+    }
+  }, []);
+
+  const clearSuppressHover = React.useCallback(() => setSuppressHover(false), []);
+
+  return {
+    mode,
+    open,
+    suppressHover,
+    setMode,
+    setOpen,
+    collapse,
+    clearSuppressHover,
+  };
+}
 
 /** 文档标题条目（仅取 1~4 级标题） */
 export interface TocEntry {
@@ -128,10 +193,44 @@ function TocNodeItem({
 export function ZensicalToc({
   entries,
   bodyRef,
+  scrollRef,
+  docMode = false,
+  mode = "hover",
+  open = false,
+  suppressHover = false,
+  onModeChange,
+  onOpenChange,
+  onCollapse,
+  onClearSuppressHover,
+  footer,
 }: {
   entries: TocEntry[];
-  bodyRef: React.RefObject<HTMLDivElement>;
+  bodyRef?: React.RefObject<HTMLDivElement | null>;
+  /** 文档级 TOC 直接指定正文滚动容器，避免向上查找失准。 */
+  scrollRef?: React.RefObject<HTMLDivElement | null>;
+  /** 文档级侧栏模式（支持收起/悬浮显示/固定）。 */
+  docMode?: boolean;
+  /** 文档级显示模式。 */
+  mode?: TocMode;
+  /** 悬浮模式下是否已点击展开并保持。 */
+  open?: boolean;
+  /** 收起后是否抑制悬浮展开，直到鼠标离开触发区。 */
+  suppressHover?: boolean;
+  /** 切换悬浮显示 / 固定。 */
+  onModeChange?: (mode: TocMode) => void;
+  /** 点击展开（保持展开）。 */
+  onOpenChange?: (open: boolean) => void;
+  /** 收起目录（保留右侧触发条）。 */
+  onCollapse?: () => void;
+  /** 鼠标离开目录区域后解除悬浮抑制。 */
+  onClearSuppressHover?: () => void;
+  /** 目录列表下方的附加区块（如单元标签面板）。 */
+  footer?: React.ReactNode;
 }) {
+  const getScroller = React.useCallback(
+    () => scrollRef?.current ?? findScrollContainer(bodyRef?.current ?? null),
+    [scrollRef, bodyRef]
+  );
   const [activeId, setActiveId] = React.useState(entries[0]?.id ?? "");
   const [collapsed, setCollapsed] = React.useState<Set<string>>(() => new Set());
   const tree = React.useMemo(() => buildTree(entries), [entries]);
@@ -152,7 +251,7 @@ export function ZensicalToc({
         .map((entry) => document.getElementById(entry.id))
         .filter((el): el is HTMLElement => Boolean(el));
       if (els.length === 0) return;
-      const scroller = findScrollContainer(bodyRef.current);
+      const scroller = getScroller();
       const threshold = (scroller ? scroller.getBoundingClientRect().top : 0) + 88;
       let current = els[0].id;
       for (const el of els) {
@@ -171,7 +270,7 @@ export function ZensicalToc({
     const schedule = () => {
       if (!raf) raf = window.requestAnimationFrame(update);
     };
-    const scroller = findScrollContainer(bodyRef.current);
+    const scroller = getScroller();
     const target: EventTarget = scroller ?? window;
     target.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("resize", schedule);
@@ -181,7 +280,7 @@ export function ZensicalToc({
       window.removeEventListener("resize", schedule);
       if (raf) window.cancelAnimationFrame(raf);
     };
-  }, [entries, bodyRef]);
+  }, [entries, getScroller]);
 
   const toggle = React.useCallback((id: string) => {
     setCollapsed((prev) => {
@@ -208,13 +307,15 @@ export function ZensicalToc({
 
   const allCollapsed =
     parentIds.length > 0 && parentIds.every((id) => collapsed.has(id));
+  const [hovered, setHovered] = React.useState(false);
+  const expanded = mode === "pinned" || open || (hovered && !suppressHover);
 
-  return (
-    <aside className="zm-toc" aria-label="文档目录">
-      <div className="zm-toc-head">
-        <span className="zm-toc-title">
-          <ListTree className="size-3" /> 目录
-        </span>
+  const head = (
+    <div className="zm-toc-head">
+      <span className="zm-toc-title">
+        <ListTree className="size-3" /> 目录
+      </span>
+      <div className="zm-toc-actions">
         {parentIds.length > 0 && (
           <button
             type="button"
@@ -230,19 +331,87 @@ export function ZensicalToc({
             )}
           </button>
         )}
+        {docMode && (
+          <>
+            <button
+              type="button"
+              className={`zm-toc-toggle-all${mode === "pinned" ? " zm-toc-action-active" : ""}`}
+              onClick={() => onModeChange?.(mode === "pinned" ? "hover" : "pinned")}
+              title={mode === "pinned" ? "取消固定（改为悬浮显示）" : "固定目录"}
+              aria-label={mode === "pinned" ? "取消固定（改为悬浮显示）" : "固定目录"}
+            >
+              {mode === "pinned" ? <PinOff className="size-3" /> : <Pin className="size-3" />}
+            </button>
+            <button
+              type="button"
+              className="zm-toc-toggle-all"
+              onClick={onCollapse}
+              title="收起目录"
+              aria-label="收起目录"
+            >
+              <EyeOff className="size-3" />
+            </button>
+          </>
+        )}
       </div>
-      <nav className="zm-toc-list">
-        {tree.map((node) => (
-          <TocNodeItem
-            key={node.id}
-            node={node}
-            activeId={activeId}
-            collapsed={collapsed}
-            onToggle={toggle}
-            onJump={jump}
-          />
-        ))}
-      </nav>
+    </div>
+  );
+
+  const nav = (
+    <nav className="zm-toc-list">
+      {tree.map((node) => (
+        <TocNodeItem
+          key={node.id}
+          node={node}
+          activeId={activeId}
+          collapsed={collapsed}
+          onToggle={toggle}
+          onJump={jump}
+        />
+      ))}
+    </nav>
+  );
+
+  if (docMode) {
+    return (
+      <div
+        className={`zm-toc-dock zm-toc-dock--${mode}${expanded && mode !== "pinned" ? " zm-toc-dock--expanded" : ""}`}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => {
+          setHovered(false);
+          onClearSuppressHover?.();
+        }}
+      >
+        <button
+          type="button"
+          className="zm-toc-rail"
+          onClick={() => {
+            if (mode === "pinned" || open) onCollapse?.();
+            else onOpenChange?.(true);
+          }}
+          title={expanded ? "收起目录" : "悬浮或点击展开目录"}
+          aria-label={expanded ? "收起目录" : "悬浮或点击展开目录"}
+        >
+          {expanded ? (
+            <ChevronRight className="size-3" />
+          ) : (
+            <ListTree className="size-3" />
+          )}
+          <span>目录</span>
+        </button>
+        <aside className="zm-toc zm-toc--doc" aria-label="文档目录">
+          {head}
+          {entries.length > 0 && nav}
+          {footer}
+        </aside>
+      </div>
+    );
+  }
+
+  return (
+    <aside className="zm-toc" aria-label="文档目录">
+      {head}
+      {nav}
     </aside>
   );
 }

@@ -100,7 +100,7 @@ export interface ParsedMarkdown {
 
 /** Zensical 内置提示块类型与默认标题（中文）。 */
 export const ADMONITION_TYPES: Record<string, { label: string; icon: string }> = {
-  note: { label: "备注", icon: "info" },
+  note: { label: "备注", icon: "note" },
   abstract: { label: "摘要", icon: "abstract" },
   summary: { label: "摘要", icon: "abstract" },
   tldr: { label: "摘要", icon: "abstract" },
@@ -345,6 +345,45 @@ function collectIndented(
       continue;
     }
     break;
+  }
+  while (content.length && !content[content.length - 1].trim()) content.pop();
+  return { content, next: k };
+}
+
+/** 判断某一行是否属于新的块级语法（用于终止未缩进的提示/折叠块正文）。 */
+function isBlockBoundary(line: string, lines: string[], index: number): boolean {
+  if (ADMONITION_RE.test(line)) return true;
+  if (FENCE_RE.test(line)) return true;
+  if (ATX_RE.test(line)) return true;
+  if (HR_RE.test(line)) return true;
+  if (TAB_RE.test(line)) return true;
+  if (line.trim() === "$$") return true;
+  if (/^\s*>/.test(line)) return true;
+  if (/^\{:\s*.*?\}\s*$/.test(line.trim())) return true;
+  if (line.includes("|") && index + 1 < lines.length && TABLE_SEP_RE.test(lines[index + 1])) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 收集提示块 / 折叠块正文：
+ * 1. 优先按 2~4 空格缩进收集（与 Zensical 官方语法一致）；
+ * 2. 若正文未缩进（例如 `??? question "标题"` 下一行直接写 `答案是 **42**。`），
+ *    则吸收紧随其后的连续文本行，直到空行或下一个块级语法，避免正文掉到折叠块外而始终可见。
+ */
+function collectAdmonitionContent(
+  lines: string[],
+  start: number
+): { content: string[]; next: number } {
+  const indented = collectIndented(lines, start);
+  if (indented.content.length > 0) return indented;
+  const content: string[] = [];
+  let k = start;
+  while (k < lines.length && lines[k].trim()) {
+    if (k > start && isBlockBoundary(lines[k], lines, k)) break;
+    content.push(lines[k]);
+    k++;
   }
   while (content.length && !content[content.length - 1].trim()) content.pop();
   return { content, next: k };
@@ -762,7 +801,7 @@ function parseBlocks(
       const kind = rawKind.toLowerCase();
       const title = dq ?? sq ?? bare ?? null;
       const collapsed = prefix === "???+" ? "open" : prefix === "???" ? "closed" : "none";
-      const { content, next } = collectIndented(lines, i + 1);
+      const { content, next } = collectAdmonitionContent(lines, i + 1);
       blocks.push({
         type: "admonition",
         kind,

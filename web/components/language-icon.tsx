@@ -1,6 +1,34 @@
 "use client";
 
-import { Database } from "lucide-react";
+/** Lucide `database-cog`（v1.63.0）官方 SVG 路径；当前项目的 lucide-react 尚未导出该图标。 */
+export function DatabaseCogIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="m14.305 19.53.923-.382" />
+      <path d="m15.228 16.852-.923-.383" />
+      <path d="m16.852 15.228-.383-.923" />
+      <path d="m16.852 20.772-.383.924" />
+      <path d="m19.148 15.228.383-.923" />
+      <path d="m19.53 21.696-.382-.924" />
+      <path d="m20.772 16.852.924-.383" />
+      <path d="m20.772 19.148.924.383" />
+      <path d="M21 10.5V5" />
+      <path d="M3 12a9 3 0 0 0 7.599 2.963" />
+      <path d="M3 5v14a9 3 0 0 0 8.148 2.987" />
+      <circle cx="18" cy="18" r="3" />
+      <ellipse cx="12" cy="5" rx="9" ry="3" />
+    </svg>
+  );
+}
 
 // 官方 Python 双色 Logo（蓝 #3776AB / 黄 #FFD43B），路径来自 Devicon（MIT）。
 // 与 data-source-icon.tsx 保持一致的裸图形渲染方式，无背景瓦片。
@@ -58,5 +86,5 @@ export function LanguageIcon({
 }) {
   if (language === "python") return <PythonIcon className={className} />;
   if (language === "markdown") return <MarkdownIcon className={className} />;
-  return <Database className={`size-4 shrink-0 text-sky-500 ${className ?? ""}`} />;
+  return <DatabaseCogIcon className={`size-4 shrink-0 text-sky-500 ${className ?? ""}`} />;
 }

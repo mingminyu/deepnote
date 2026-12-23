@@ -14,20 +14,20 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import {
-  AlertTriangle,
-  BookOpen,
   Bug,
   Check,
-  CheckCircle2,
   ChevronRight,
+  CircleHelp,
   Copy,
-  FileCode2,
-  HelpCircle,
+  Flame,
+  FlaskConical,
   Info,
-  Lightbulb,
-  Quote,
-  ShieldAlert,
-  XCircle,
+  MessageSquareQuote,
+  NotebookText,
+  OctagonAlert,
+  Paperclip,
+  TriangleAlert,
+  Zap,
 } from "lucide-react";
 
 import {
@@ -60,18 +60,20 @@ hljs.registerLanguage("html", xml);
 hljs.registerLanguage("yaml", yaml);
 hljs.registerLanguage("yml", yaml);
 
+/** Zensical modern 主题官方 admonition 图标（Lucide）。 */
 const ADMONITION_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
+  note: Paperclip,
+  abstract: NotebookText,
   info: Info,
-  abstract: BookOpen,
-  tip: Lightbulb,
-  success: CheckCircle2,
-  question: HelpCircle,
-  warning: AlertTriangle,
-  failure: XCircle,
-  danger: ShieldAlert,
+  tip: Flame,
+  success: Check,
+  question: CircleHelp,
+  warning: TriangleAlert,
+  failure: OctagonAlert,
+  danger: Zap,
   bug: Bug,
-  example: FileCode2,
-  quote: Quote,
+  example: FlaskConical,
+  quote: MessageSquareQuote,
 };
 
 function attrProps(attrs?: Attrs, baseClassName?: string): Record<string, unknown> {
@@ -326,35 +328,47 @@ function Admonition({
   footnotePrefix: string;
   onToggleTask?: (line: number) => void;
 }) {
+  const detailsRef = React.useRef<HTMLDetailsElement>(null);
+  React.useEffect(() => {
+    if (detailsRef.current) detailsRef.current.open = collapsed === "open";
+  }, [collapsed]);
   const meta = ADMONITION_TYPES[kind.toLowerCase()];
   const Icon = ADMONITION_ICONS[meta?.icon ?? "info"] ?? Info;
   const className = `zm-admonition zm-admonition--${meta?.icon ?? "info"}${inline ? ` zm-admonition--inline-${inline}` : ""}`;
-  const inner = (
-    <>
-      <div className="zm-admonition-title">
-        <Icon className="zm-admonition-icon" />
-        <span>{title ?? meta?.label ?? "备注"}</span>
-        {collapsed !== "none" && <ChevronRight className="zm-admonition-chevron" />}
-      </div>
-      <div className="zm-admonition-body">
-        <BlockNodes
-          blocks={children}
-          footnotePrefix={footnotePrefix}
-          onToggleTask={onToggleTask}
-        />
-      </div>
-    </>
+  const titleNode = (
+    <div className="zm-admonition-title">
+      <Icon className="zm-admonition-icon" />
+      <span>{title ?? meta?.label ?? "备注"}</span>
+      {collapsed !== "none" && <ChevronRight className="zm-admonition-chevron" />}
+    </div>
+  );
+  const bodyNode = (
+    <div className="zm-admonition-body">
+      <BlockNodes
+        blocks={children}
+        footnotePrefix={footnotePrefix}
+        onToggleTask={onToggleTask}
+      />
+    </div>
   );
   if (collapsed !== "none") {
+    // 正文必须放在 <summary> 之外：浏览器仅折叠 summary 之后的兄弟节点，
+    // 若把正文也塞进 summary，无论 ??? 是否展开都会始终可见。
     return (
-      <details className={className} open={collapsed === "open"} {...attrProps(attrs)}>
-        <summary className="zm-admonition-summary">{inner}</summary>
+      <details
+        ref={detailsRef}
+        className={className}
+        {...attrProps(attrs)}
+      >
+        <summary className="zm-admonition-summary">{titleNode}</summary>
+        {bodyNode}
       </details>
     );
   }
   return (
     <div className={className} {...attrProps(attrs)}>
-      {inner}
+      {titleNode}
+      {bodyNode}
     </div>
   );
 }
@@ -466,13 +480,36 @@ function inlineText(nodes: MdInline[]): string {
     .trim();
 }
 
+/** 单元格稳定的标题 ID 前缀：文档级 TOC 与单元格渲染共用，保证点击跳转命中。 */
+export function headingPrefixForCell(cellId: string): string {
+  return `zm-${cellId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+}
+
+/** 汇总整个笔记本所有 Markdown 单元格的 1~4 级标题，层级跨单元格连续。 */
+export function collectDocumentToc(
+  cells: { id: string; language: string; source: string }[]
+): TocEntry[] {
+  const entries: TocEntry[] = [];
+  const stack: { level: number; id: string }[] = [];
+  for (const cell of cells) {
+    if (cell.language !== "markdown" || !cell.source.trim()) continue;
+    const { entries: cellEntries } = collectHeadings(
+      parseZensical(cell.source).blocks,
+      headingPrefixForCell(cell.id),
+      stack
+    );
+    entries.push(...cellEntries);
+  }
+  return entries;
+}
+
 function collectHeadings(
   blocks: MdBlock[],
-  prefix: string
+  prefix: string,
+  stack: { level: number; id: string }[] = []
 ): { headingIds: Map<MdBlock, string>; entries: TocEntry[] } {
   const headingIds = new Map<MdBlock, string>();
   const entries: TocEntry[] = [];
-  const stack: { level: number; id: string }[] = [];
   let seq = 0;
 
   function visit(list: MdBlock[]) {
@@ -656,15 +693,18 @@ export function ZensicalMarkdown({
   source,
   onSourceChange,
   toc = true,
+  headingPrefix,
 }: {
   source: string;
   /** 传入后预览中的任务列表复选框可直接反向勾选到单元格源码。 */
   onSourceChange?: (next: string) => void;
-  /** 是否展示右侧目录（默认展示，语法速查等小预览可关闭）。 */
+  /** 是否展示单元格内目录（文档级 TOC 启用时关闭）。 */
   toc?: boolean;
+  /** 稳定的标题 ID 前缀，供文档级 TOC 跳转命中。 */
+  headingPrefix?: string;
 }) {
   const reactId = React.useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  const footnotePrefix = `zm-${reactId}`;
+  const footnotePrefix = headingPrefix ?? `zm-${reactId}`;
   const bodyRef = React.useRef<HTMLDivElement>(null);
   const [tocHovered, setTocHovered] = React.useState(false);
   const parsed = React.useMemo(() => parseZensical(source), [source]);

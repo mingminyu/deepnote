@@ -1,4 +1,4 @@
-import { api } from "@/lib/api";
+import { API_BASE, api, getToken } from "@/lib/api";
 import type { ConfiguredModel } from "@/lib/model-providers";
 
 /** 一条对话消息。role 为 user / assistant / system。 */
@@ -36,6 +36,27 @@ export function discoverModels(model: ConfiguredModel): Promise<{ id: string; na
   }).then((res) => res.models);
 }
 
+function aiRequestBody(input: {
+  messages: AiChatMessage[];
+  currentCode: string;
+  language: "python" | "sql";
+  model: ConfiguredModel;
+}) {
+  return {
+    messages: input.messages,
+    currentCode: input.currentCode,
+    language: input.language,
+    provider: {
+      protocol: input.model.protocol,
+      apiBaseUrl: input.model.apiBaseUrl,
+      apiKey: input.model.apiKey,
+      modelId: input.model.modelId,
+      providerKind: input.model.providerKind,
+      providerKey: input.model.providerKey,
+    },
+  };
+}
+
 export function chatWithAI(input: {
   messages: AiChatMessage[];
   currentCode: string;
@@ -44,18 +65,159 @@ export function chatWithAI(input: {
 }): Promise<AiChatResult> {
   return api<AiChatResult>("/api/ai/chat", {
     method: "POST",
-    body: JSON.stringify({
-      messages: input.messages,
-      currentCode: input.currentCode,
-      language: input.language,
-      provider: {
-        protocol: input.model.protocol,
-        apiBaseUrl: input.model.apiBaseUrl,
-        apiKey: input.model.apiKey,
-        modelId: input.model.modelId,
-        providerKind: input.model.providerKind,
-        providerKey: input.model.providerKey,
-      },
-    }),
+    body: JSON.stringify(aiRequestBody(input)),
   });
+}
+
+/**
+ * 流式调用后端 AI 代理：解析 SSE 的 delta / done / error 事件，
+ * 每收到一段文本立即回调 onDelta，最终返回完整结果与代码块。
+ */
+export async function streamChatWithAI(
+  input: {
+    messages: AiChatMessage[];
+    currentCode: string;
+    language: "python" | "sql";
+    model: ConfiguredModel;
+  },
+  onDelta: (text: string) => void,
+  signal?: AbortSignal
+): Promise<AiChatResult> {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/ai/chat/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(aiRequestBody(input)),
+      cache: "no-store",
+      signal,
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new Error("无法连接后端服务，请确认 FastAPI 已启动");
+  }
+  if (!response.ok) {
+    let detail = `请求失败 (${response.status})`;
+    try {
+      const body = await response.json();
+      if (body?.detail) detail = body.detail;
+    } catch {
+      // keep generic message
+    }
+    throw new Error(detail);
+  }
+  if (!response.body) throw new Error("模型服务未返回流式内容");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let fullText = "";
+  let doneResult: AiChatResult | null = null;
+  let streamError = "";
+
+  const handleEvent = (event: string, data: string) => {
+    if (!data) return;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (event === "delta" && typeof payload.text === "string") {
+      fullText += payload.text;
+      onDelta(payload.text);
+    } else if (event === "error") {
+      streamError = String(payload.message ?? "模型流式返回失败");
+    } else if (event === "done") {
+      doneResult = {
+        reply: String(payload.reply ?? fullText),
+        code: String(payload.code ?? ""),
+        codeLanguage: String(payload.codeLanguage ?? ""),
+        model: String(payload.model ?? input.model.modelId),
+      };
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const raw = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      const lines = raw.split("\n");
+      let event = "message";
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+      }
+      handleEvent(event, dataLines.join("\n"));
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
+  if (buffer.trim()) {
+    const lines = buffer.trim().split("\n");
+    let event = "message";
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    }
+    handleEvent(event, dataLines.join("\n"));
+  }
+  if (streamError) throw new Error(streamError);
+  if (doneResult) return doneResult;
+  const blocks = parseAiReplyBlocks(fullText);
+  const firstCode = blocks.find((b) => b.type === "code");
+  return {
+    reply: fullText,
+    code: firstCode?.type === "code" ? firstCode.code : "",
+    codeLanguage: firstCode?.type === "code" ? firstCode.language : "",
+    model: input.model.modelId,
+  };
+}
+
+/** 流式回复事件：直接驱动 notebook 中的 AI 单元创建与更新。 */
+export type AiStreamEvent =
+  | { type: "start" }
+  | { type: "delta"; text: string }
+  | { type: "done"; reply: string; model: string }
+  | { type: "cancel" };
+
+/** AI 回复按代码块切分为 Markdown / Python / SQL 段落，用于直接生成对应单元。 */
+export type AiReplySegment =
+  | { type: "markdown"; text: string }
+  | { type: "code"; language: "python" | "sql"; code: string };
+
+const AI_FENCE_RE = /```([A-Za-z0-9+#_-]*)\s*\n([\s\S]*?)```/g;
+
+export function parseAiReplyBlocks(reply: string): AiReplySegment[] {
+  const segments: AiReplySegment[] = [];
+  const source = reply || "";
+  let cursor = 0;
+  AI_FENCE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = AI_FENCE_RE.exec(source)) !== null) {
+    const before = source.slice(cursor, match.index).trim();
+    if (before) segments.push({ type: "markdown", text: before });
+    const tag = (match[1] || "").toLowerCase();
+    const code = match[2].replace(/\n$/, "").trimEnd();
+    if (tag === "sql") {
+      segments.push({ type: "code", language: "sql", code });
+    } else if (tag === "python" || tag === "py" || !tag) {
+      segments.push({ type: "code", language: "python", code });
+    } else {
+      // 非 Python / SQL 代码块按 Markdown 原文保留，避免丢失内容。
+      segments.push({ type: "markdown", text: match[0] });
+    }
+    cursor = match.index + match[0].length;
+  }
+  const tail = source.slice(cursor).trim();
+  if (tail) segments.push({ type: "markdown", text: tail });
+  return segments;
 }

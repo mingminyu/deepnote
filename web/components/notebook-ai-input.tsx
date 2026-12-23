@@ -7,9 +7,7 @@ import {
   CalendarDays,
   Check,
   ChevronDown,
-  Code2,
   Download,
-  FileText,
   Globe,
   Loader2,
   Minimize2,
@@ -17,8 +15,8 @@ import {
   Plus,
   Search,
   ShieldCheck,
+  Square,
   Target,
-  User,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -38,7 +36,12 @@ import {
   MODEL_PROVIDERS_STORAGE_KEY,
   type ConfiguredModel,
 } from "@/lib/model-providers";
-import { chatWithAI, type AiChatMessage } from "@/lib/ai";
+import {
+  chatWithAI,
+  streamChatWithAI,
+  type AiChatMessage,
+  type AiStreamEvent,
+} from "@/lib/ai";
 import { errMsg } from "@/lib/notebooks";
 
 /** 当前选中模型在 localStorage 中的键（跨笔记/刷新保留）。 */
@@ -123,31 +126,30 @@ interface NotebookAiInputProps {
   currentCode: string;
   /** 当前目标单元语言。 */
   language: "python" | "sql";
-  /** 把 AI 代码写入目标单元。 */
-  onApplyCode: (code: string) => void;
-  /** SQL 上下文返回 SQL 时：自动创建 SQL 单元并按默认数据源执行；返回是否已执行。 */
-  onAutoRunSql?: (sql: string) => boolean;
   /** 递增时聚焦输入框（由单元上的 AI 图标触发）。 */
   focusToken: number;
+  /** 流式事件交由工作区直接落入 Markdown / Python / SQL 单元。 */
+  onAiStreamEvent?: (event: AiStreamEvent) => void;
 }
 
 /**
- * 笔记底部的 AI 交互输入框（harness）：多轮对话 + 代码生成。
+ * 笔记底部的 AI 交互输入框（harness）：流式生成并直接写入笔记本单元。
+ * 回复内容不在输入框内展示，而是以 AI 标识的 Markdown / Python / SQL 单元呈现。
  * 模型与凭据来自「AI模型 → 模型管理」配置，经后端代理调用。
  */
 export function NotebookAiInput({
   currentCode,
   language,
-  onApplyCode,
-  onAutoRunSql,
   focusToken,
+  onAiStreamEvent,
 }: NotebookAiInputProps) {
   /** 富文本输入区（contentEditable）：文字与内嵌附件芯片混排，DOM 为内容事实来源。 */
   const editorRef = React.useRef<HTMLDivElement>(null);
   const [editorText, setEditorText] = React.useState("");
+  /** 仅保存对话上下文（供 /compact 与 /export 使用），不在输入框区域渲染。 */
   const [bubbles, setBubbles] = React.useState<Bubble[]>([]);
   const [sending, setSending] = React.useState(false);
-  const scrollRef = React.useRef<HTMLDivElement>(null);
+  const abortRef = React.useRef<AbortController | null>(null);
   /** 内嵌附件数据（芯片 id -> 附件）。 */
   const attsRef = React.useRef<Map<string, Attachment>>(new Map());
   const [canSend, setCanSend] = React.useState(false);
@@ -202,13 +204,6 @@ export function NotebookAiInput({
     if (focusToken > 0) editorRef.current?.focus();
   }, [focusToken]);
 
-  // 新消息出现时滚动到底部。
-  React.useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [bubbles, sending]);
-
   // 保存当前选择，供下次进入/刷新时沿用。
   function chooseModel(id: string) {
     setModel(id);
@@ -244,14 +239,6 @@ export function NotebookAiInput({
     }
     return [...map.entries()].map(([provider, items]) => ({ provider, items }));
   }, [models, query]);
-
-  function applyCode(bubbleId: string) {
-    setBubbles((current) =>
-      current.map((item) => (item.id === bubbleId ? { ...item, applied: true } : item))
-    );
-    const target = bubbles.find((item) => item.id === bubbleId);
-    if (target?.code) onApplyCode(target.code);
-  }
 
   /** 同步输入区纯文本状态；并清理已删除芯片的附件数据。 */
   function syncEditorState() {
@@ -521,48 +508,50 @@ export function NotebookAiInput({
     clearEditor();
     setMenuOpen(false);
     setSending(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    onAiStreamEvent?.({ type: "start" });
     try {
-      const result = await chatWithAI({
-        messages: history,
-        currentCode,
-        language,
-        model: selectedModel,
-      });
-      // SQL 任务判定：AI 明确返回 sql 代码块，或 SQL 上下文中返回了代码。
-      // 命中即自动创建 SQL 单元并按默认数据源执行，不依赖当前单元语言。
-      const replyLang = (result.codeLanguage ?? "").trim().toLowerCase();
-      const isSqlReply =
-        Boolean(result.code) &&
-        (replyLang === "sql" || (!replyLang && language === "sql"));
-      const assistantId = `a-${Date.now()}`;
+      const result = await streamChatWithAI(
+        { messages: history, currentCode, language, model: selectedModel },
+        (delta) => onAiStreamEvent?.({ type: "delta", text: delta }),
+        controller.signal
+      );
+      // 仅保留对话上下文（供 /compact 与 /export），回复正文直接落入笔记本单元。
       setBubbles((current) => [
         ...current,
         {
-          id: assistantId,
+          id: `a-${Date.now()}`,
           role: "assistant",
           content: result.reply || "（无回复内容）",
           code: result.code || undefined,
-          codeLanguage: replyLang || undefined,
-          autoSql: isSqlReply || undefined,
+          codeLanguage: result.codeLanguage || undefined,
         },
       ]);
-      if (isSqlReply) {
-        const executed = onAutoRunSql?.(result.code) === true;
-        setBubbles((current) =>
-          current.map((item) =>
-            item.id === assistantId ? { ...item, autoSqlExecuted: executed } : item
-          )
-        );
-      }
+      onAiStreamEvent?.({
+        type: "done",
+        reply: result.reply,
+        model: selectedModel.label,
+      });
     } catch (error) {
-      toast.error(`AI 调用失败：${errMsg(error)}`);
-      // 移除刚才的用户气泡，避免对话历史与失败请求错位。
-      setBubbles((current) => current.filter((item) => item.id !== userBubble.id));
-      // 恢复正文文字（内嵌芯片无法原样恢复，文字不丢）。
-      setEditorContent(text);
+      if (error instanceof DOMException && error.name === "AbortError") {
+        toast.info("已停止 AI 生成");
+      } else {
+        toast.error(`AI 调用失败：${errMsg(error)}`);
+        // 移除刚才的用户气泡，避免对话历史与失败请求错位。
+        setBubbles((current) => current.filter((item) => item.id !== userBubble.id));
+        // 恢复正文文字（内嵌芯片无法原样恢复，文字不丢）。
+        setEditorContent(text);
+      }
+      onAiStreamEvent?.({ type: "cancel" });
     } finally {
+      abortRef.current = null;
       setSending(false);
     }
+  }
+
+  function stop() {
+    abortRef.current?.abort();
   }
 
   function onKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
@@ -814,99 +803,18 @@ export function NotebookAiInput({
 
   return (
     <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
-      {bubbles.length > 0 && (
-        <div
-          ref={scrollRef}
-          className="max-h-64 space-y-3 overflow-y-auto border-b border-slate-100 px-4 py-3"
-        >
-          {bubbles.map((bubble) => (
-            <div
-              key={bubble.id}
-              className={`flex gap-2 ${bubble.role === "user" ? "justify-end" : "justify-start"}`}
-            >
-              {bubble.role === "assistant" && (
-                <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
-                  <Bot className="h-3.5 w-3.5" />
-                </div>
-              )}
-              <div
-                className={`max-w-[85%] rounded-lg px-3 py-2 text-xs leading-relaxed ${
-                  bubble.role === "user"
-                    ? "bg-blue-500 text-white"
-                    : "bg-slate-50 text-slate-700"
-                }`}
-              >
-                <div className="whitespace-pre-wrap break-words">{bubble.content}</div>
-                {bubble.role === "user" && (bubble.images?.length || bubble.files?.length) ? (
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                    {bubble.images?.map((src) => (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
-                        key={src.slice(-24)}
-                        src={src}
-                        alt="截图"
-                        title="点击预览"
-                        onClick={() => setPreviewSrc(src)}
-                        className="h-16 cursor-zoom-in rounded-md border border-white/30 object-cover transition-opacity hover:opacity-90"
-                      />
-                    ))}
-                    {bubble.files?.map((f) => (
-                      <span
-                        key={f.name}
-                        className="flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[10px]"
-                      >
-                        <FileText className="h-3 w-3" /> {f.name}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-                {bubble.code && (
-                  <div className="mt-2 overflow-hidden rounded-md border border-slate-200 bg-slate-900">
-                    <div className="flex items-center justify-between border-b border-slate-700 px-2 py-1">
-                      <span className="flex items-center gap-1 text-[10px] text-slate-400">
-                        <Code2 className="h-3 w-3" /> {bubble.codeLanguage || language}
-                      </span>
-                      {(!bubble.codeLanguage || bubble.codeLanguage === language) && (
-                        <button
-                          type="button"
-                          disabled={bubble.applied}
-                          onClick={() => applyCode(bubble.id)}
-                          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-emerald-300 transition-colors hover:bg-slate-700 disabled:cursor-default disabled:text-slate-500"
-                        >
-                          {bubble.applied ? <Check className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
-                          {bubble.applied ? "已写入单元" : "写入当前单元"}
-                        </button>
-                      )}
-                    </div>
-                    <pre className="max-h-48 overflow-auto px-3 py-2 text-[11px] leading-relaxed text-slate-100">
-                      <code>{bubble.code}</code>
-                    </pre>
-                  </div>
-                )}
-                {bubble.autoSql && (
-                  <div
-                    className={`mt-1.5 text-[10px] ${
-                      bubble.autoSqlExecuted ? "text-emerald-600" : "text-amber-600"
-                    }`}
-                  >
-                    {bubble.autoSqlExecuted
-                      ? "已自动创建 SQL 单元并按默认数据源执行"
-                      : "已自动创建 SQL 单元；笔记未配置默认数据源，请为该单元选择数据源后执行"}
-                  </div>
-                )}
-              </div>
-              {bubble.role === "user" && (
-                <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-50 text-blue-600">
-                  <User className="h-3.5 w-3.5" />
-                </div>
-              )}
-            </div>
-          ))}
-          {sending && (
-            <div className="flex items-center gap-2 text-xs text-slate-400">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" /> AI 正在生成…
-            </div>
-          )}
+      {sending && (
+        <div className="flex items-center justify-between border-b border-slate-100 px-4 py-1.5 text-[11px] text-violet-600">
+          <span className="flex items-center gap-1.5">
+            <Loader2 className="h-3 w-3 animate-spin" /> AI 正在流式写入单元…
+          </span>
+          <button
+            type="button"
+            onClick={stop}
+            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+          >
+            <Square className="h-2.5 w-2.5" /> 停止
+          </button>
         </div>
       )}
 
@@ -1188,15 +1096,26 @@ export function NotebookAiInput({
                 </PopoverPrimitive.Content>
               </PopoverPrimitive.Portal>
             </PopoverPrimitive.Root>
-            <button
-              type="button"
-              title="发送"
-              disabled={!canSend || sending || pendingCommand === "goal"}
-              onClick={() => void send()}
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-500 text-white transition-colors hover:bg-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowUp className="h-4 w-4" />}
-            </button>
+            {sending ? (
+              <button
+                type="button"
+                title="停止生成"
+                onClick={stop}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-600 text-white transition-colors hover:bg-slate-700"
+              >
+                <Square className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                title="发送"
+                disabled={!canSend || pendingCommand === "goal"}
+                onClick={() => void send()}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-500 text-white transition-colors hover:bg-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <ArrowUp className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </div>
       </div>
