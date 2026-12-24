@@ -4,6 +4,10 @@
 
 @layer base {
   :root {
+    /* 中文界面字体：macOS 命中「苹方简」(PingFang SC)，Windows 命中「微软雅黑」(Microsoft YaHei) */
+    --font-sans-cn: "PingFang SC", "PingFang SC Regular", "Hiragino Sans GB",
+      "Microsoft YaHei", "微软雅黑", -apple-system, BlinkMacSystemFont,
+      "Segoe UI", "Helvetica Neue", Arial, sans-serif;
     --background: oklch(1 0 0);
     --foreground: oklch(0.145 0 0);
     --card: oklch(1 0 0);
@@ -73,11 +77,46 @@
   }
 }
 
+/* 已被 AI 输入框引用的单元按钮：紫色柔光呼吸光晕 */
+@keyframes ai-cell-ref-glow {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 2px rgba(139, 92, 246, 0.16),
+      0 0 8px 2px rgba(139, 92, 246, 0.26);
+  }
+  50% {
+    box-shadow:
+      0 0 0 3px rgba(139, 92, 246, 0.24),
+      0 0 14px 4px rgba(139, 92, 246, 0.44);
+  }
+}
+.ai-cell-ref-glow {
+  animation: ai-cell-ref-glow 2.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ai-cell-ref-glow {
+    animation: none;
+    box-shadow:
+      0 0 0 3px rgba(139, 92, 246, 0.18),
+      0 0 12px 3px rgba(139, 92, 246, 0.36);
+  }
+}
+
 @layer base {
   * {
     @apply border-border;
   }
   body {
     @apply bg-background text-foreground;
+    font-family: var(--font-sans-cn);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
   }
 }

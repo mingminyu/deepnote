@@ -250,10 +250,13 @@ export default function NotebookCodeEditor({
   onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
   readOnlyMessage?: string;
 }) {
-  // 行高随字号缩放（13px 时保持原 20px 行高），Monaco 需显式高度：按行数估算
+  // 行高随字号缩放（13px 时保持原 20px 行高），Monaco 需显式高度：
+  // 先按行数估算，挂载后按真实内容高度同步，折叠代码时同步收缩，不留空白。
   const lineHeight = Math.round(fontSize * 20 / 13);
   const lineCount = Math.max(value.split("\n").length, 1);
-  const height = lineCount * lineHeight + 12;
+  const estimatedHeight = lineCount * lineHeight + 12;
+  const [contentHeight, setContentHeight] = React.useState<number | null>(null);
+  const height = contentHeight ?? estimatedHeight;
 
   const editorRef = React.useRef<monacoNs.editor.IStandaloneCodeEditor | null>(null);
   const mouseDisposableRef = React.useRef<monacoNs.IDisposable | null>(null);
@@ -316,6 +319,18 @@ export default function NotebookCodeEditor({
         onMount={(editor, monaco) => {
           editorRef.current = editor;
           setEditorReady(true);
+          // Monaco 折叠后隐藏行不再占位，按真实内容高度收缩编辑器（同时兼容自动换行）。
+          const syncHeight = () => {
+            const next = Math.ceil(editor.getContentHeight());
+            if (next > 0) {
+              setContentHeight((prev) =>
+                prev !== null && Math.abs(prev - next) < 2 ? prev : next
+              );
+            }
+          };
+          editor.onDidContentSizeChange(syncHeight);
+          editor.onDidChangeHiddenAreas(() => window.requestAnimationFrame(syncHeight));
+          window.requestAnimationFrame(syncHeight);
           registerSqlCompletions(monaco);
           if (notebookId > 0) registerPythonCompletions(monaco, notebookId, kernel);
           editor.onDidFocusEditorText(() => {
@@ -343,8 +358,8 @@ export default function NotebookCodeEditor({
           readOnlyMessage: { value: readOnlyMessage },
           fontSize,
           lineHeight,
-          // 固定使用等宽字体栈，保证空格与字母宽度一致（避免 ui-monospace 在部分系统回退导致空格偏宽）
-          fontFamily: "Consolas, 'Courier New', monospace",
+          // 固定使用等宽字体栈，保证空格与字母宽度一致（macOS 用 SF Mono/Menlo，Windows 用 Consolas）
+          fontFamily: "'SF Mono', Menlo, Monaco, Consolas, 'Courier New', monospace",
           fontLigatures: false,
           letterSpacing: 0,
           minimap: { enabled: false },

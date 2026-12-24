@@ -18,6 +18,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Search,
   Sparkles,
   Square,
   Tag,
@@ -25,7 +26,9 @@ import {
   X,
 } from "lucide-react";
 
+import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { DataSourceIcon } from "@/components/data-source-icon";
+import { LanguageIcon } from "@/components/language-icon";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -43,15 +46,14 @@ import {
 } from "@/components/ui/select";
 import {
   getHighlightLines,
-  normalizeStreamText,
   type CellComment,
   type CellLanguage,
   type NotebookCell,
   type SqlResult,
 } from "@/lib/notebooks";
 import type { DataSourceOption } from "@/lib/data-sources";
-import { LanguageIcon } from "@/components/language-icon";
 import { SqlResultTable } from "@/components/sql-result-table";
+import { AnsiStreamOutput } from "@/components/ansi-stream-output";
 import { ZensicalMarkdown } from "@/components/zensical-markdown";
 
 const NotebookCodeEditor = dynamic(() => import("./notebook-code-editor"), {
@@ -87,13 +89,15 @@ interface CellProps {
   /** 从右侧标签面板跳转命中时短暂高亮。 */
   flash?: boolean;
   onChange: (patch: Partial<NotebookCell>) => void;
-  onInsert: (index: number) => void;
+  onInsert: (index: number, language: CellLanguage) => void;
   onDelete: (index: number) => void;
   onDuplicate: (index: number) => void;
   onReorder: (from: number, to: number) => void;
   onRun: () => void;
   onStop: () => void;
-  onAi: () => void;
+  onAi: (cell: NotebookCell) => void;
+  /** 该单元是否已被底部 AI 输入框引用（图标变紫并带光晕）。 */
+  aiReferenced?: boolean;
   /** 单元代码区获得焦点时通知工作区，用于确定 AI 代码写入目标。 */
   onFocus: () => void;
   onAddComment: (content: string) => void;
@@ -103,12 +107,18 @@ interface CellProps {
 
 const DRAG_MIME = "application/x-deepnote-cell";
 
-/** Bootstrap Icons 的 OpenAI 图标（16×16 网格），绿色仅由按钮样式决定。 */
-function OpenAiIcon({ className }: { className?: string }) {
+/** Bootstrap Icons 的 OpenAI 图标（16×16 网格），颜色由按钮/内联样式决定。 */
+function OpenAiIcon({
+  className,
+  fill,
+}: {
+  className?: string;
+  fill?: string;
+}) {
   return (
     <svg
       viewBox="0 0 16 16"
-      fill="currentColor"
+      fill={fill ?? "currentColor"}
       className={className}
       aria-hidden="true"
     >
@@ -340,26 +350,173 @@ function CommentPanel({
   );
 }
 
+/** 点击「+」后可选的单元类型，顺序与文案与底部 AI 命令面板保持一致。 */
+const INSERT_BLOCKS: {
+  language: CellLanguage;
+  title: string;
+  desc: string;
+  keywords: string;
+}[] = [
+  {
+    language: "python",
+    title: "Python 代码",
+    desc: "可执行 Python 单元",
+    keywords: "python py code 代码",
+  },
+  {
+    language: "markdown",
+    title: "Markdown",
+    desc: "标题、段落与富文本",
+    keywords: "markdown md 文本 段落 标题",
+  },
+  {
+    language: "sql",
+    title: "SQL",
+    desc: "查询数据库、DataFrame 或 CSV 文件",
+    keywords: "sql 查询 数据库 impala hive",
+  },
+];
+
 function InsertDivider({
   onInsert,
   hidden,
 }: {
-  onInsert: () => void;
+  onInsert: (language: CellLanguage) => void;
   hidden?: boolean;
 }) {
+  const [open, setOpen] = React.useState(false);
+  const [query, setQuery] = React.useState("");
+  const [active, setActive] = React.useState(0);
+  const searchRef = React.useRef<HTMLInputElement>(null);
+
+  const filtered = React.useMemo(() => {
+    const keyword = query.trim().toLowerCase();
+    if (!keyword) return INSERT_BLOCKS;
+    return INSERT_BLOCKS.filter((item) =>
+      `${item.title} ${item.desc} ${item.keywords}`
+        .toLowerCase()
+        .includes(keyword)
+    );
+  }, [query]);
+
+  function resetAndClose(nextOpen: boolean) {
+    setOpen(nextOpen);
+    if (!nextOpen) {
+      setQuery("");
+      setActive(0);
+    }
+  }
+
+  function choose(language: CellLanguage) {
+    onInsert(language);
+    resetAndClose(false);
+  }
+
+  function handleKeyDown(event: React.KeyboardEvent) {
+    if (!filtered.length) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActive((current) => (current + 1) % filtered.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActive((current) => (current - 1 + filtered.length) % filtered.length);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const picked = filtered[Math.min(active, filtered.length - 1)];
+      if (picked) choose(picked.language);
+    }
+  }
+
   return (
-    <div
-      className={`group/div relative flex h-5 cursor-pointer items-center justify-center ${
-        hidden ? "invisible" : ""
-      }`}
-      onClick={onInsert}
-      title="在此添加单元"
-    >
-      <div className="absolute inset-x-1 top-1/2 h-px -translate-y-1/2 bg-transparent transition-colors group-hover/div:bg-emerald-300" />
-      <span className="z-10 hidden h-5 w-5 items-center justify-center rounded-full border border-emerald-300 bg-white text-emerald-600 shadow-sm group-hover/div:flex">
-        <Plus className="h-3 w-3" />
-      </span>
-    </div>
+    <PopoverPrimitive.Root open={open} onOpenChange={resetAndClose}>
+      <div
+        className={`group/div relative flex h-5 items-center justify-center ${
+          hidden ? "invisible" : ""
+        }`}
+      >
+        <div className="absolute inset-x-1 top-1/2 h-px -translate-y-1/2 bg-transparent transition-colors group-hover/div:bg-emerald-300" />
+        <PopoverPrimitive.Trigger asChild>
+          <button
+            type="button"
+            title="在此添加单元"
+            aria-label="在此添加单元"
+            className={`z-10 h-5 w-5 items-center justify-center rounded-full border border-emerald-300 bg-white text-emerald-600 shadow-sm transition-transform hover:scale-110 ${
+              open ? "flex" : "hidden group-hover/div:flex"
+            }`}
+          >
+            <Plus className="h-3 w-3" />
+          </button>
+        </PopoverPrimitive.Trigger>
+      </div>
+
+      <PopoverPrimitive.Portal>
+        <PopoverPrimitive.Content
+          side="bottom"
+          align="center"
+          sideOffset={6}
+          avoidCollisions
+          collisionPadding={12}
+          className="z-[70] w-[320px] rounded-xl border border-slate-200 bg-white p-2 shadow-xl outline-none"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            searchRef.current?.focus();
+          }}
+          onKeyDown={handleKeyDown}
+        >
+          <div className="flex items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-2 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100">
+            <Search className="h-4 w-4 shrink-0 text-slate-400" />
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setActive(0);
+              }}
+              placeholder="搜索单元类型…"
+              aria-label="搜索单元类型"
+              className="w-full bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400"
+            />
+          </div>
+
+          <div className="mt-1.5 max-h-80 overflow-y-auto">
+            {filtered.map((item, idx) => (
+              <button
+                key={item.language}
+                type="button"
+                onMouseEnter={() => setActive(idx)}
+                onClick={() => choose(item.language)}
+                className={`flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors ${
+                  idx === Math.min(active, filtered.length - 1)
+                    ? "bg-slate-100"
+                    : "hover:bg-slate-50"
+                }`}
+              >
+                <span className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 [&_svg]:size-5">
+                  <LanguageIcon language={item.language} />
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-sm font-medium text-slate-800">
+                    {item.title}
+                  </span>
+                  <span className="block truncate text-xs text-slate-500">
+                    {item.desc}
+                  </span>
+                </span>
+              </button>
+            ))}
+            {filtered.length === 0 && (
+              <div className="px-3 py-6 text-center text-xs text-slate-400">
+                没有匹配的单元类型
+              </div>
+            )}
+          </div>
+
+          <div className="mt-1 border-t border-slate-100 px-2 pt-1.5 text-[10px] text-slate-400">
+            ↑↓ 选择 · Enter 插入 · Esc 取消
+          </div>
+        </PopoverPrimitive.Content>
+      </PopoverPrimitive.Portal>
+    </PopoverPrimitive.Root>
   );
 }
 
@@ -389,6 +546,7 @@ export function NotebookCell({
   onRun,
   onStop,
   onAi,
+  aiReferenced = false,
   onFocus,
   onAddComment,
   onUpdateComment,
@@ -497,8 +655,13 @@ export function NotebookCell({
     onChange({ highlightLines: next });
   }
 
-  // 最近一次运行状态：有执行计数即已运行过，再按语言判断成功 / 失败。Markdown 单元不执行。
-  const hasRun = cell.language !== "markdown" && cell.executionCount != null;
+  // 最近一次运行状态：有执行计数即已运行过，再按语言判断成功 / 失败。
+  // 重新运行（含排队中）时立即隐藏旧状态，待本次执行结束后再展示。Markdown 单元不执行。
+  const hasRun =
+    cell.language !== "markdown" &&
+    cell.executionCount != null &&
+    !running &&
+    !queued;
   const runOk =
     hasRun &&
     (cell.language === "sql"
@@ -510,6 +673,10 @@ export function NotebookCell({
     (running || queued || dragging || commentsOpen || moreOpen || tagOpen
       ? " !opacity-100"
       : "");
+  /** 已被 AI 输入框引用的单元：快捷工具条常驻显示，不依赖悬浮或聚焦。 */
+  const quickToolbarVisible = aiReferenced
+    ? `${toolbarVisible} !opacity-100`
+    : toolbarVisible;
 
   return (
     <div
@@ -522,7 +689,9 @@ export function NotebookCell({
         }
       }}
     >
-      {index === 0 && <InsertDivider onInsert={() => onInsert(0)} hidden={locked} />}
+      {index === 0 && (
+        <InsertDivider onInsert={(language) => onInsert(0, language)} hidden={locked} />
+      )}
 
       <div
         className={`group relative rounded-lg transition-shadow ${
@@ -569,7 +738,7 @@ export function NotebookCell({
 
         {/* 悬浮工具条：运行 / 上移 / 下移 / 删除 / 更多 */}
         <div
-          className={`absolute -top-3.5 right-[3.75rem] z-30 flex h-8 items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 shadow-md [&_button_svg]:size-3.5 ${toolbarVisible}`}
+          className={`absolute -top-3.5 right-[3.75rem] z-30 flex h-8 items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 shadow-md [&_button_svg]:size-3.5 ${quickToolbarVisible}`}
         >
           <Button
             variant="ghost"
@@ -608,11 +777,26 @@ export function NotebookCell({
           <Button
             variant="ghost"
             size="icon"
-            className="h-7 w-7 text-emerald-600 hover:bg-emerald-50"
-            title="AI 助手"
-            onClick={onAi}
+            className={`h-7 w-7 transition-all ${
+              aiReferenced
+                ? "ai-cell-ref-glow rounded-full bg-violet-100 text-violet-600 ring-1 ring-violet-300 hover:bg-violet-200/80"
+                : "text-emerald-600 hover:bg-emerald-50"
+            }`}
+            title={
+              aiReferenced
+                ? "已引用到 AI 输入框（再次点击取消引用）"
+                : "AI 助手（引用本单元输入与输出）"
+            }
+            onClick={(event) => {
+              // 取消引用时主动失焦，避免按钮残留焦点使工具条无法立即隐藏。
+              if (aiReferenced) event.currentTarget.blur();
+              onAi(cell);
+            }}
           >
-            <OpenAiIcon className="h-3.5 w-3.5" />
+            <OpenAiIcon
+              className="h-3.5 w-3.5"
+              fill={aiReferenced ? "#7c3aed" : undefined}
+            />
           </Button>
           {!locked && (
             <>
@@ -982,7 +1166,9 @@ export function NotebookCell({
             </div>
           ) : (
             <div
-              className="cursor-text border-t border-slate-100 px-1 py-1"
+              className={`cursor-text border-t border-slate-100 px-1 pt-1 ${
+                hasRun ? "pb-3" : "pb-1"
+              }`}
               onClick={() => {
                 if (!locked) setEditing(true);
               }}
@@ -1010,9 +1196,9 @@ export function NotebookCell({
             </div>
           )}
 
-          {/* 运行状态：绿勾（失败为红叉）骑在代码区与输出区之间的分割线上，不带数字 */}
+          {/* 运行状态：绿勾（失败为红叉）居中骑在分割线上；代码区底部留白保证不遮挡最后一行 */}
           {hasRun && (
-            <div className="relative h-0">
+            <div className="relative h-0 border-t border-slate-100">
               <span
                 className="absolute -top-[7px] left-3 z-10 flex h-3.5 w-3.5 items-center justify-center bg-white"
                 title={runOk ? "运行成功" : "运行失败"}
@@ -1028,10 +1214,10 @@ export function NotebookCell({
 
           {cell.language === "python" && cell.outputs.length > 0 && (
             <div
-              className="max-h-80 overflow-auto border-t border-slate-100 bg-slate-50/70 px-3 py-2 font-mono"
+              className="max-h-80 overflow-auto bg-slate-50/70 px-3 py-2 font-mono"
               style={{
                 fontSize,
-                fontFamily: "Consolas, 'Courier New', monospace",
+                fontFamily: "'SF Mono', Menlo, Monaco, Consolas, 'Courier New', monospace",
               }}
             >
               {cell.startedAt && (
@@ -1052,14 +1238,13 @@ export function NotebookCell({
                     {output.traceback ? `\n${output.traceback}` : ""}
                   </pre>
                 ) : (
-                  <pre
+                  <AnsiStreamOutput
                     key={i}
-                    className={`whitespace-pre-wrap ${
+                    text={output.text ?? ""}
+                    className={
                       output.name === "stderr" ? "text-amber-700" : "text-slate-700"
-                    }`}
-                  >
-                    {output.text ? normalizeStreamText(output.text) : ""}
-                  </pre>
+                    }
+                  />
                 )
               )}
             </div>
@@ -1081,7 +1266,10 @@ export function NotebookCell({
         )}
       </div>
 
-      <InsertDivider onInsert={() => onInsert(index + 1)} hidden={locked} />
+      <InsertDivider
+        onInsert={(language) => onInsert(index + 1, language)}
+        hidden={locked}
+      />
     </div>
   );
 }

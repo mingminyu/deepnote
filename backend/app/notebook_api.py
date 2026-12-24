@@ -9,17 +9,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import queue
+import re
+import subprocess
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import StreamingResponse
 
 # Shared helpers are defined by api.py before this module is imported.
-from .api import load_visible_data_source, require
+from .api import (
+    USER_SELECT,
+    has_permission,
+    load_visible_data_source,
+    public_user,
+    require,
+)
+from .auth import decode_token
 from .db import connect, now_iso
 from .execution import (
     _jupyter_kernelspecs,
@@ -30,6 +41,7 @@ from .execution import (
     execute_python_with_stream,
     execute_sql,
     interrupt_python,
+    restart_python,
     stop_session,
 )
 from .schemas import (
@@ -1069,6 +1081,191 @@ def interrupt_notebook_cell(
     with connect() as conn:
         _, _ = _accessible_notebook(conn, notebook_id, user["id"], "read")
     return {"interrupted": interrupt_python(notebook_id)}
+
+
+@router.post("/notebooks/{notebook_id}/restart")
+def restart_notebook_kernel(
+    notebook_id: int,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Restart an accessible notebook's Python kernel (clears variables)."""
+    with connect() as conn:
+        _, _ = _accessible_notebook(conn, notebook_id, user["id"], "read")
+    return {"restarted": restart_python(notebook_id)}
+
+
+def _project_root_for_notebook(conn: Any, dir_id: int) -> tuple[Path, str]:
+    """Resolve a notebook's top-level project folder on disk (auto-created)."""
+    name = "root"
+    if dir_id:
+        cur = conn.execute(
+            "SELECT id, parent_id, name FROM analysis_dirs WHERE id = ?",
+            (dir_id,),
+        ).fetchone()
+        seen: set[int] = set()
+        names: list[str] = []
+        while cur and cur["id"] not in seen:
+            seen.add(cur["id"])
+            names.append(cur["name"])
+            if not cur["parent_id"]:
+                break
+            cur = conn.execute(
+                "SELECT id, parent_id, name FROM analysis_dirs WHERE id = ?",
+                (cur["parent_id"],),
+            ).fetchone()
+        if names:
+            name = names[-1]
+    safe = re.sub(r"[^\w.\-]+", "_", name.strip()).strip("._")
+    if not safe or safe in {".", ".."}:
+        safe = "root"
+    path = Path(__file__).resolve().parents[2] / "projects" / safe
+    path.mkdir(parents=True, exist_ok=True)
+    return path, safe
+
+
+async def _serve_terminal_pty(websocket: WebSocket, path: Path) -> None:
+    """Bridge a WebSocket to a PTY-backed interactive shell rooted at ``path``."""
+    if os.name == "nt":
+        await websocket.send_json({"type": "error", "detail": "当前系统不支持 Web 终端"})
+        await websocket.close()
+        return
+    import fcntl
+    import pty
+    import signal
+    import struct
+    import termios
+
+    master_fd, slave_fd = pty.openpty()
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    shell = env.get("SHELL") or "/bin/bash"
+    if not Path(shell).is_file():
+        shell = "/bin/sh"
+    proc = subprocess.Popen(
+        [shell],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd=str(path),
+        env=env,
+        preexec_fn=os.setsid,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    try:
+        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    except OSError:
+        pass
+
+    loop = asyncio.get_running_loop()
+    out_queue: "asyncio.Queue[str | None]" = asyncio.Queue()
+
+    def _read_pty() -> None:
+        try:
+            while True:
+                chunk = os.read(master_fd, 4096)
+                if not chunk:
+                    break
+                loop.call_soon_threadsafe(
+                    out_queue.put_nowait, chunk.decode("utf-8", "replace")
+                )
+        except OSError:
+            pass
+        finally:
+            loop.call_soon_threadsafe(out_queue.put_nowait, None)
+
+    reader = threading.Thread(target=_read_pty, daemon=True)
+    reader.start()
+
+    async def _writer() -> None:
+        while True:
+            chunk = await out_queue.get()
+            if chunk is None:
+                break
+            try:
+                await websocket.send_json({"type": "output", "data": chunk})
+            except (WebSocketDisconnect, RuntimeError):
+                break
+        try:
+            await websocket.send_json({"type": "closed"})
+            await websocket.close()
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+
+    writer_task = asyncio.create_task(_writer())
+    try:
+        await websocket.send_json({"type": "ready", "path": str(path)})
+        while True:
+            message = await websocket.receive_json()
+            kind = message.get("type")
+            if kind == "input":
+                data = str(message.get("data") or "")
+                if data:
+                    try:
+                        os.write(master_fd, data.encode("utf-8"))
+                    except OSError:
+                        pass
+            elif kind == "resize":
+                cols = max(20, min(400, int(message.get("cols") or 80)))
+                rows = max(5, min(200, int(message.get("rows") or 24)))
+                try:
+                    fcntl.ioctl(
+                        master_fd,
+                        termios.TIOCSWINSZ,
+                        struct.pack("HHHH", rows, cols, 0, 0),
+                    )
+                except OSError:
+                    pass
+    except (WebSocketDisconnect, RuntimeError, ValueError, TypeError):
+        pass
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        writer_task.cancel()
+
+
+@router.websocket("/notebooks/{notebook_id}/terminal/ws")
+async def notebook_terminal_ws(
+    websocket: WebSocket,
+    notebook_id: int,
+    token: str = "",
+):
+    """Interactive web terminal for a notebook's top-level project folder."""
+    user_id = decode_token(token) if token else None
+    if user_id is None:
+        await websocket.close(code=4401)
+        return
+    with connect() as conn:
+        row = conn.execute(USER_SELECT + "WHERE u.id = ?", (user_id,)).fetchone()
+        if (
+            row is None
+            or not row["is_active"]
+            or not has_permission(conn, public_user(row), ANALYSIS_PERMISSION)
+        ):
+            await websocket.close(code=4403)
+            return
+        try:
+            nb, _ = _accessible_notebook(conn, notebook_id, user_id, "read")
+            path, _ = _project_root_for_notebook(conn, nb["dir_id"])
+        except HTTPException:
+            await websocket.close(code=4403)
+            return
+    await websocket.accept()
+    await _serve_terminal_pty(websocket, path)
 
 
 @router.post("/notebooks/execute/sql")

@@ -4,13 +4,18 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import {
   ArchiveRestore,
+  ArrowLeftFromLine,
   BookOpen,
   ChartNoAxesCombined,
+  ChevronDown,
   ChevronRight,
   History,
+  Play,
   RefreshCw,
   Save,
   Settings,
+  Square,
+  SquareTerminal,
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -26,6 +31,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -36,11 +47,13 @@ import { useSession } from "@/lib/auth";
 import type { DataSourceOption } from "@/lib/data-sources";
 import * as notebooksApi from "@/lib/notebooks";
 import {
+  buildCellReference,
   collectCellTags,
   DEFAULT_NOTEBOOK_FONT_SIZE,
   NOTEBOOK_FONT_SIZES,
   errMsg,
   type AnalysisDir,
+  type CellReference,
   type KernelOption,
   type NotebookCell,
   type NotebookDetail,
@@ -55,6 +68,11 @@ import {
 import { NotebookAiInput } from "@/components/notebook-ai-input";
 import { parseAiReplyBlocks, type AiStreamEvent } from "@/lib/ai";
 import { NotebookTagsPanel } from "@/components/notebook-tags-panel";
+import {
+  NotebookBottomDock,
+  type BottomDockTab,
+  type TerminalSession,
+} from "@/components/notebook-bottom-dock";
 import { NotebookCell as CellView } from "@/components/notebook-cell";
 import { NotebookShareDialog } from "@/components/notebook-share-dialog";
 import { NotebookSidebar } from "@/components/notebook-sidebar";
@@ -99,8 +117,21 @@ export default function NotebookWorkspace() {
   const [activeId, setActiveId] = React.useState<number | null>(null);
   /** 最近获得焦点/点击 AI 图标的代码单元，作为 AI 代码写入目标。 */
   const [focusedCellId, setFocusedCellId] = React.useState<string | null>(null);
-  /** 递增令牌：通知底部 AI 输入框聚焦文本框。 */
+  /** 递增令牌：通知底部 AI 输入框聚焦文本框并插入单元引用。 */
   const [aiFocusToken, setAiFocusToken] = React.useState(0);
+  const aiFocusSeqRef = React.useRef(0);
+  const [aiReferenceRequest, setAiReferenceRequest] = React.useState<{
+    token: number;
+    cellId: string;
+    /** null 表示取消该单元在输入框中的引用。 */
+    reference: CellReference | null;
+  } | null>(null);
+  /** 底部 AI 输入框中当前被引用的单元 id，用于高亮对应单元的 AI 图标。 */
+  const [referencedCellIds, setReferencedCellIds] = React.useState<string[]>([]);
+  const referencedCellIdSet = React.useMemo(
+    () => new Set(referencedCellIds),
+    [referencedCellIds]
+  );
   /** 流式 AI 回复当前写入的临时 Markdown 单元 id。 */
   const aiStreamCellIdRef = React.useRef<string | null>(null);
   const [openTabs, setOpenTabs] = React.useState<OpenTab[]>(() => {
@@ -154,6 +185,11 @@ export default function NotebookWorkspace() {
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false);
   const [titleEditing, setTitleEditing] = React.useState(false);
   const [titleDraft, setTitleDraft] = React.useState("");
+  const [toolbarExtrasOpen, setToolbarExtrasOpen] = React.useState(true);
+  const [bottomDockTab, setBottomDockTab] = React.useState<BottomDockTab>("ai");
+  const [terminalSessions, setTerminalSessions] = React.useState<TerminalSession[]>([]);
+  const [activeTerminalId, setActiveTerminalId] = React.useState(0);
+  const terminalSeqRef = React.useRef(0);
   const { confirm, confirmDialog } = useConfirm();
 
   function commitTitleEdit() {
@@ -371,6 +407,8 @@ export default function NotebookWorkspace() {
     runAbortRef.current?.abort();
     runningRef.current = null;
     setRunningId(null);
+    setTerminalSessions([]);
+    setActiveTerminalId(0);
     // 旧笔记的在途保存结果不得回写到新笔记状态。
     editSeqRef.current += 1;
     savedSeqRef.current = editSeqRef.current;
@@ -389,6 +427,13 @@ export default function NotebookWorkspace() {
   React.useEffect(() => {
     window.localStorage.setItem("deepnote.analysis.sidebarWidth", String(sidebarWidth));
   }, [sidebarWidth]);
+
+  // 切换笔记时关闭旧笔记的终端会话（终端工作目录绑定笔记所属项目）。
+  React.useEffect(() => {
+    setTerminalSessions([]);
+    setActiveTerminalId(0);
+    setBottomDockTab("ai");
+  }, [activeId]);
 
   // 自动保存：以最后一次单元格内容变更为准，空闲 AUTO_SAVE_IDLE_MS 后写盘；
   // 保存期间继续输入不会回滚编辑器内容，而是保留 dirty 并排队保存最新版本。
@@ -801,12 +846,17 @@ export default function NotebookWorkspace() {
     );
   }
 
-  function insertCell(index: number) {
+  function insertCell(
+    index: number,
+    language: notebooksApi.CellLanguage = "python"
+  ) {
+    const cell = notebooksApi.newCell(language);
     mutate((current) => {
       const cells = [...current.cells];
-      cells.splice(index, 0, notebooksApi.newCell("python"));
+      cells.splice(index, 0, cell);
       return { ...current, cells };
     });
+    setFocusedCellId(cell.id);
   }
 
   /** 标题栏语法速查「插入」：写入最近聚焦的 Markdown 单元，没有则新建并立即渲染预览。 */
@@ -950,6 +1000,8 @@ export default function NotebookWorkspace() {
           toast.error("请先在笔记设置中选择 SQL 数据源，或为该单元选择数据源");
           return;
         }
+        // 重跑前清空旧结果与状态，避免本次执行期间残留上次的执行结果。
+        patchCell(cellId, { sqlResult: null });
         const result = await notebooksApi.runSql(
           dataSourceId,
           cell.source,
@@ -966,8 +1018,13 @@ export default function NotebookWorkspace() {
       const d = new Date();
       const pad = (n: number, width = 2) => String(n).padStart(width, "0");
       const liveStartedAt = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
-      // 重跑前清空旧输出与时长，避免旧进度条与新进度条同时显示。
-      patchCell(cellId, { outputs: [], startedAt: undefined, durationMs: undefined });
+      // 重跑前清空旧输出、执行计数与时长，避免旧进度条与上次运行状态残留。
+      patchCell(cellId, {
+        outputs: [],
+        executionCount: null,
+        startedAt: undefined,
+        durationMs: undefined,
+      });
       // 流式输出仅更新视图，不触碰 editSeq / 自动保存；执行结束后由 patchCell 一次性落盘最终结果。
       const result = await notebooksApi.runPythonStream(
         current.id,
@@ -1046,6 +1103,23 @@ export default function NotebookWorkspace() {
     pumpQueue();
   }
 
+  /** 自上而下按文档顺序串行运行所有代码单元（跳过 Markdown）。 */
+  function runAllCells() {
+    const current = notebookRef.current;
+    if (!current) return;
+    for (const cell of current.cells) {
+      if (cell.language === "markdown") continue;
+      runCell(cell.id);
+    }
+  }
+
+  /** 中止整批运行：清空排队单元并中断当前正在执行的单元。 */
+  function stopAllCells() {
+    runQueueRef.current = [];
+    setQueuedIds([]);
+    if (runningRef.current) void stopCell(runningRef.current);
+  }
+
   async function stopCell(cellId: string) {
     // 排队中的单元直接移出队列，无需后端中断。
     if (runQueueRef.current.includes(cellId)) {
@@ -1066,9 +1140,55 @@ export default function NotebookWorkspace() {
     }
   }
 
-  function openAiAssistant() {
-    // 聚焦底部 AI 输入框；当前目标单元由各单元的 onFocus 已记录。
-    setAiFocusToken((value) => value + 1);
+  function openAiAssistant(cell: NotebookCell) {
+    // 切到 AI 标签、聚焦输入框；已引用时再次点击则取消引用，否则插入/更新引用芯片。
+    setBottomDockTab("ai");
+    setFocusedCellId(cell.id);
+    const token = (aiFocusSeqRef.current += 1);
+    const index = notebook?.cells.findIndex((item) => item.id === cell.id) ?? -1;
+    const alreadyReferenced = referencedCellIdSet.has(cell.id);
+    setAiReferenceRequest({
+      token,
+      cellId: cell.id,
+      reference: alreadyReferenced
+        ? null
+        : buildCellReference(cell, index >= 0 ? index + 1 : 1),
+    });
+    setAiFocusToken(token);
+  }
+
+  function handleBottomTabChange(tab: BottomDockTab) {
+    if (tab === "terminal" && terminalSessions.length === 0) {
+      openNewTerminal();
+      return;
+    }
+    setBottomDockTab(tab);
+  }
+
+  function openNewTerminal() {
+    terminalSeqRef.current += 1;
+    const id = terminalSeqRef.current;
+    setTerminalSessions((prev) => [
+      ...prev,
+      { id, label: `终端 ${prev.length + 1}` },
+    ]);
+    setActiveTerminalId(id);
+    setBottomDockTab("terminal");
+  }
+
+  function closeTerminal(id: number) {
+    const remaining = terminalSessions.filter((item) => item.id !== id);
+    if (activeTerminalId === id) {
+      setActiveTerminalId(remaining[remaining.length - 1]?.id ?? 0);
+    }
+    if (remaining.length === 0) setBottomDockTab("ai");
+    setTerminalSessions(remaining);
+  }
+
+  function closeAllTerminals() {
+    setTerminalSessions([]);
+    setActiveTerminalId(0);
+    setBottomDockTab("ai");
   }
 
   // ------------------------------------------------------------- versions ----
@@ -1386,40 +1506,150 @@ export default function NotebookWorkspace() {
                 更新时间: {formatUpdatedAt(notebook.updatedAt)}
               </span>
               <div className="ml-auto flex items-center gap-0.5">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-slate-500"
-                  title="Zensical Markdown 语法速查"
-                  aria-label="Zensical Markdown 语法速查"
-                  onClick={() => setSyntaxOpen(true)}
-                >
-                  <BookOpen className="h-4 w-4" />
-                </Button>
-                {notebook.isOwner !== false && (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 text-slate-500"
-                    title="访问权限：授权其他用户"
-                    onClick={() => {
-                      setShareTarget(notebook);
-                      setShareOpen(true);
-                    }}
+                <div className="inline-flex h-7 items-center rounded-md border border-slate-200 bg-white">
+                  <button
+                    type="button"
+                    title={
+                      runningId || queuedIds.length > 0
+                        ? "停止运行"
+                        : "运行（自上而下依次运行所有单元格）"
+                    }
+                    onClick={
+                      runningId || queuedIds.length > 0 ? stopAllCells : runAllCells
+                    }
+                    className={`flex h-full items-center gap-1.5 rounded-l-md px-2.5 text-xs font-medium ${
+                      runningId || queuedIds.length > 0
+                        ? "text-rose-600 hover:bg-rose-50"
+                        : "text-slate-700 hover:bg-slate-50"
+                    }`}
                   >
-                    <Users className="h-4 w-4" />
-                  </Button>
-                )}
+                    {runningId || queuedIds.length > 0 ? (
+                      <>
+                        <Square className="h-3.5 w-3.5" fill="currentColor" /> 停止
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3.5 w-3.5" /> 运行
+                      </>
+                    )}
+                  </button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        title="更多运行操作"
+                        className="flex h-full items-center rounded-r-md border-l border-slate-200 px-1.5 text-slate-500 hover:bg-slate-50"
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-24 min-w-0 text-xs">
+                      <DropdownMenuItem
+                        onSelect={runAllCells}
+                        className="text-emerald-700 focus:text-emerald-700"
+                      >
+                        <Play className="mr-2 h-3.5 w-3.5" /> 运行
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={async () => {
+                          if (runningId || runQueueRef.current.length > 0) {
+                            toast.warning("请先停止正在运行的单元，再重启内核");
+                            return;
+                          }
+                          try {
+                            await notebooksApi.restartPython(notebook.id);
+                            toast.success("内核已重启，变量已清空");
+                          } catch (error) {
+                            toast.error(`重启内核失败：${errMsg(error)}`);
+                          }
+                        }}
+                      >
+                        <RefreshCw className="mr-2 h-3.5 w-3.5" /> 重启
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-emerald-600"
+                  title={notebookReadOnly ? `${readOnlyReason}，不可保存版本` : "保存"}
+                  disabled={notebookReadOnly}
+                  onClick={saveVersion}
+                >
+                  <Save className="h-4 w-4" />
+                </Button>
                 <Button
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7 text-slate-500"
-                  title={canEditNotebook ? "笔记设置" : readOnlyReason}
-                  disabled={!canEditNotebook}
-                  onClick={() => void openSettings()}
+                  title="新建终端"
+                  aria-label="新建终端"
+                  onClick={openNewTerminal}
                 >
-                  <Settings className="h-4 w-4" />
+                  <SquareTerminal className="h-4 w-4" />
                 </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-slate-500"
+                  title="历史版本"
+                  onClick={openVersions}
+                >
+                  <History className="h-4 w-4" />
+                </Button>
+                <button
+                  type="button"
+                  title={toolbarExtrasOpen ? "收起更多工具" : "展开更多工具"}
+                  aria-label={toolbarExtrasOpen ? "收起更多工具" : "展开更多工具"}
+                  aria-expanded={toolbarExtrasOpen}
+                  onClick={() => setToolbarExtrasOpen((open) => !open)}
+                  className="mx-0.5 flex h-7 w-5 items-center justify-center rounded hover:bg-slate-100"
+                >
+                  {toolbarExtrasOpen ? (
+                    <span className="h-4 w-px bg-slate-200" />
+                  ) : (
+                    <ArrowLeftFromLine className="h-3.5 w-3.5 text-slate-500" />
+                  )}
+                </button>
+                {toolbarExtrasOpen && (
+                  <>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 text-slate-500"
+                      title="Zensical Markdown 语法速查"
+                      aria-label="Zensical Markdown 语法速查"
+                      onClick={() => setSyntaxOpen(true)}
+                    >
+                      <BookOpen className="h-4 w-4" />
+                    </Button>
+                    {notebook.isOwner !== false && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 text-slate-500"
+                        title="访问权限：授权其他用户"
+                        onClick={() => {
+                          setShareTarget(notebook);
+                          setShareOpen(true);
+                        }}
+                      >
+                        <Users className="h-4 w-4" />
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 text-slate-500"
+                      title={canEditNotebook ? "笔记设置" : readOnlyReason}
+                      disabled={!canEditNotebook}
+                      onClick={() => void openSettings()}
+                    >
+                      <Settings className="h-4 w-4" />
+                    </Button>
+                  </>
+                )}
                 {notebookLocked && lockedByDir && (
                   <Button
                     variant="ghost"
@@ -1431,38 +1661,6 @@ export default function NotebookWorkspace() {
                     <ArchiveRestore className="h-4 w-4" />
                   </Button>
                 )}
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-slate-500"
-                  title="重新加载笔记"
-                  onClick={async () => {
-                    await flushSave();
-                    const data = await notebooksApi.getNotebook(notebook.id);
-                    applyServerNotebook(data);
-                  }}
-                >
-                  <RefreshCw className="h-4 w-4" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-slate-500"
-                  title="版本历史"
-                  onClick={openVersions}
-                >
-                  <History className="h-4 w-4" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-emerald-600"
-                  title={notebookReadOnly ? `${readOnlyReason}，不可保存版本` : "保存版本"}
-                  disabled={notebookReadOnly}
-                  onClick={saveVersion}
-                >
-                  <Save className="h-4 w-4" />
-                </Button>
               </div>
             </div>
 
@@ -1509,6 +1707,7 @@ export default function NotebookWorkspace() {
                         onRun={() => runCell(cell.id)}
                         onStop={() => void stopCell(cell.id)}
                         onAi={openAiAssistant}
+                        aiReferenced={referencedCellIdSet.has(cell.id)}
                         onFocus={() => setFocusedCellId(cell.id)}
                         onAddComment={(content) => addComment(cell.id, content)}
                         onUpdateComment={(commentId, content) =>
@@ -1520,16 +1719,29 @@ export default function NotebookWorkspace() {
                     ))}
                   </div>
                 </div>
-                <div className="shrink-0 bg-white px-6 pb-3 pt-2">
-                  <div className={`mx-auto ${widthClass}`}>
+                <NotebookBottomDock
+                  notebookId={notebook.id}
+                  activeTab={bottomDockTab}
+                  onTabChange={handleBottomTabChange}
+                  widthClass={widthClass}
+                  aiContent={
                     <NotebookAiInput
                       currentCode={aiTargetCell()?.source ?? ""}
                       language={aiTargetCell()?.language === "sql" ? "sql" : "python"}
                       focusToken={aiFocusToken}
+                      referenceRequest={aiReferenceRequest}
+                      onReferencedCellsChange={setReferencedCellIds}
                       onAiStreamEvent={handleAiStreamEvent}
+                      bare
                     />
-                  </div>
-                </div>
+                  }
+                  sessions={terminalSessions}
+                  activeId={activeTerminalId}
+                  onSelect={setActiveTerminalId}
+                  onNew={openNewTerminal}
+                  onClose={closeTerminal}
+                  onCloseAll={closeAllTerminals}
+                />
               </div>
               {(documentToc.length > 0 || cellTags.length > 0) && (
                 <div className="hidden shrink-0 sm:block">

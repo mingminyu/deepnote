@@ -42,7 +42,7 @@ import {
   type AiChatMessage,
   type AiStreamEvent,
 } from "@/lib/ai";
-import { errMsg } from "@/lib/notebooks";
+import { errMsg, type CellLanguage, type CellReference } from "@/lib/notebooks";
 
 /** 当前选中模型在 localStorage 中的键（跨笔记/刷新保留）。 */
 const SELECTED_MODEL_KEY = "deepnote.analysis.selectedModel";
@@ -99,21 +99,30 @@ interface Bubble {
   images?: string[];
   /** 用户消息附带的文本文件。 */
   files?: { name: string; size: number }[];
+  /** 用户消息引用的单元（输入与输出已写入正文）。 */
+  cells?: { name: string }[];
   /** 气泡种类：compact 表示压缩摘要。 */
   kind?: "compact";
 }
 
-/** 输入行中的附件（粘贴截图或 /file 选择的文件）。 */
+/** 输入行中的附件（粘贴截图、/file 选择的文件或单元 AI 图标引用的单元）。 */
 interface Attachment {
   id: string;
   name: string;
   mime: string;
   size: number;
-  kind: "image" | "text";
+  kind: "image" | "text" | "cell";
   /** 图片的 data URL。 */
   dataUrl?: string;
   /** 文本文件内容（截断后）。 */
   text?: string;
+  /** 引用单元的唯一 id，重复点击同一单元时替换旧芯片。 */
+  cellId?: string;
+  /** 引用单元语言，用于代码块语言标注。 */
+  cellLanguage?: CellLanguage;
+  /** 引用单元的输入源码与整理后的输出。 */
+  cellInput?: string;
+  cellOutput?: string;
 }
 
 const MAX_ATTACHMENTS = 4;
@@ -128,8 +137,18 @@ interface NotebookAiInputProps {
   language: "python" | "sql";
   /** 递增时聚焦输入框（由单元上的 AI 图标触发）。 */
   focusToken: number;
+  /** 与 focusToken 同批次下发的单元引用；reference 为 null 时取消该单元引用。 */
+  referenceRequest?: {
+    token: number;
+    cellId: string;
+    reference: CellReference | null;
+  } | null;
+  /** 当前输入框内被引用的单元 id 变化时通知工作区，用于高亮对应单元图标。 */
+  onReferencedCellsChange?: (cellIds: string[]) => void;
   /** 流式事件交由工作区直接落入 Markdown / Python / SQL 单元。 */
   onAiStreamEvent?: (event: AiStreamEvent) => void;
+  /** 由底部统一面板承载外框时，省略自身的圆角/边框/阴影。 */
+  bare?: boolean;
 }
 
 /**
@@ -141,8 +160,13 @@ export function NotebookAiInput({
   currentCode,
   language,
   focusToken,
+  referenceRequest = null,
+  onReferencedCellsChange,
   onAiStreamEvent,
+  bare = false,
 }: NotebookAiInputProps) {
+  /** 输入卡片容器：作为命令浮层的定位锚点，并用于判定浮层内交互。 */
+  const containerRef = React.useRef<HTMLDivElement>(null);
   /** 富文本输入区（contentEditable）：文字与内嵌附件芯片混排，DOM 为内容事实来源。 */
   const editorRef = React.useRef<HTMLDivElement>(null);
   const [editorText, setEditorText] = React.useState("");
@@ -152,6 +176,8 @@ export function NotebookAiInput({
   const abortRef = React.useRef<AbortController | null>(null);
   /** 内嵌附件数据（芯片 id -> 附件）。 */
   const attsRef = React.useRef<Map<string, Attachment>>(new Map());
+  /** 上次上报的引用单元集合，避免逐字输入时重复触发父组件重渲染。 */
+  const referencedIdsRef = React.useRef<string>("");
   const [canSend, setCanSend] = React.useState(false);
   /** 图片预览（灯箱）。 */
   const [previewSrc, setPreviewSrc] = React.useState<string | null>(null);
@@ -199,10 +225,16 @@ export function NotebookAiInput({
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
-  // 单元上的 AI 图标触发聚焦。
+  // 单元上的 AI 图标触发聚焦，并把该单元的输入与输出插入为引用芯片。
   React.useEffect(() => {
     if (focusToken > 0) editorRef.current?.focus();
-  }, [focusToken]);
+    if (referenceRequest && referenceRequest.token === focusToken) {
+      if (referenceRequest.reference) insertCellReference(referenceRequest.reference);
+      else removeCellReference(referenceRequest.cellId);
+    }
+    // insertCellReference 只依赖 ref/syncEditorState，随 focusToken 触发一次。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusToken, referenceRequest]);
 
   // 保存当前选择，供下次进入/刷新时沿用。
   function chooseModel(id: string) {
@@ -240,6 +272,22 @@ export function NotebookAiInput({
     return [...map.entries()].map(([provider, items]) => ({ provider, items }));
   }, [models, query]);
 
+  /** 上报当前输入框中的单元引用 id（去重），仅在集合变化时回调。 */
+  function notifyReferencedCells() {
+    if (!onReferencedCellsChange) return;
+    const ids = Array.from(
+      new Set(
+        Array.from(attsRef.current.values())
+          .filter((att) => att.kind === "cell" && att.cellId)
+          .map((att) => att.cellId as string)
+      )
+    );
+    const key = ids.join("\u0000");
+    if (key === referencedIdsRef.current) return;
+    referencedIdsRef.current = key;
+    onReferencedCellsChange(ids);
+  }
+
   /** 同步输入区纯文本状态；并清理已删除芯片的附件数据。 */
   function syncEditorState() {
     const editor = editorRef.current;
@@ -261,6 +309,7 @@ export function NotebookAiInput({
         if (/^(\s|<br\s*\/?>)*$/i.test(editor.innerHTML)) editor.innerHTML = "";
       }
     }
+    notifyReferencedCells();
   }
 
   function onEditorInput() {
@@ -272,9 +321,7 @@ export function NotebookAiInput({
   function setEditorContent(next: string) {
     const editor = editorRef.current;
     if (editor) editor.innerText = next;
-    setEditorText(next);
-    setCanSend(next.trim().length > 0 || attsRef.current.size > 0);
-    if (!next.startsWith("/")) setSlashDismissed(false);
+    syncEditorState();
   }
 
   /** 在光标处插入内嵌附件芯片；光标不在编辑器内时追加到末尾。 */
@@ -291,12 +338,19 @@ export function NotebookAiInput({
     chip.contentEditable = "false";
     chip.dataset.attId = att.id;
     chip.className =
-      "inline-flex max-w-[220px] items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 align-middle text-[11px] text-slate-600";
+      att.kind === "cell"
+        ? "inline-flex max-w-[260px] items-center gap-1 rounded-md border border-violet-200 bg-violet-50 px-1.5 py-0.5 align-middle text-[11px] text-violet-700"
+        : "inline-flex max-w-[220px] items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 align-middle text-[11px] text-slate-600";
+    if (att.kind === "cell") {
+      chip.title = `输入：\n${att.cellInput ?? ""}\n\n输出：\n${att.cellOutput ?? ""}`;
+    }
     const icon = document.createElement("span");
-    icon.textContent = att.kind === "image" ? "🖼" : "📄";
+    icon.textContent =
+      att.kind === "image" ? "🖼" : att.kind === "cell" ? "📎" : "📄";
     icon.className = "shrink-0 text-[10px] leading-none";
     const name = document.createElement("span");
-    name.textContent = att.name;
+    name.textContent =
+      att.kind === "cell" ? `${att.name}（输入+输出）` : att.name;
     name.className = "truncate";
     const remove = document.createElement("span");
     remove.textContent = "×";
@@ -349,6 +403,45 @@ export function NotebookAiInput({
       selection?.addRange(caret);
     }
     syncEditorState();
+  }
+
+  /** 取消某个单元的引用芯片（用于再次点击单元 AI 图标时切换）。 */
+  function removeCellReference(cellId: string) {
+    const editor = editorRef.current;
+    if (!editor) return;
+    let changed = false;
+    for (const [id, att] of Array.from(attsRef.current.entries())) {
+      if (att.kind === "cell" && att.cellId === cellId) {
+        editor.querySelector(`[data-att-id="${id}"]`)?.remove();
+        attsRef.current.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) syncEditorState();
+  }
+
+  /** 插入/替换单元引用芯片：同一单元重复点击时更新为最新输入与输出。 */
+  function insertCellReference(reference: CellReference) {
+    const editor = editorRef.current;
+    if (!editor) return;
+    for (const [id, att] of Array.from(attsRef.current.entries())) {
+      if (att.kind === "cell" && att.cellId === reference.cellId) {
+        editor.querySelector(`[data-att-id="${id}"]`)?.remove();
+        attsRef.current.delete(id);
+      }
+    }
+    insertChip({
+      id: `cell-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: reference.label,
+      mime: "text/plain",
+      size: reference.input.length + reference.output.length,
+      kind: "cell",
+      cellId: reference.cellId,
+      cellLanguage: reference.language,
+      cellInput: reference.input,
+      cellOutput: reference.output,
+    });
+    editor.focus();
   }
 
   function readImageFile(file: File) {
@@ -423,11 +516,17 @@ export function NotebookAiInput({
     });
   }
 
-  /** 从编辑器 DOM 按文档顺序收集：纯文本（保留换行）、截图、文本附件。 */
-  function collectDraft(): { text: string; images: string[]; files: Attachment[] } {
+  /** 从编辑器 DOM 按文档顺序收集：纯文本（保留换行）、截图、文本附件、单元引用。 */
+  function collectDraft(): {
+    text: string;
+    images: string[];
+    files: Attachment[];
+    cells: Attachment[];
+  } {
     const textParts: string[] = [];
     const images: string[] = [];
     const files: Attachment[] = [];
+    const cells: Attachment[] = [];
     const walk = (node: Node) => {
       if (node.nodeType === Node.TEXT_NODE) {
         textParts.push(node.nodeValue ?? "");
@@ -440,6 +539,7 @@ export function NotebookAiInput({
         const att = attsRef.current.get(attId);
         if (att?.kind === "image" && att.dataUrl) images.push(att.dataUrl);
         else if (att?.kind === "text") files.push(att);
+        else if (att?.kind === "cell") cells.push(att);
         return;
       }
       if (el.tagName === "BR") {
@@ -449,7 +549,7 @@ export function NotebookAiInput({
       for (const child of Array.from(el.childNodes)) walk(child);
     };
     if (editorRef.current) walk(editorRef.current);
-    return { text: textParts.join("").replace(/\u00a0/g, " "), images, files };
+    return { text: textParts.join("").replace(/\u00a0/g, " "), images, files, cells };
   }
 
   function clearEditor() {
@@ -457,6 +557,7 @@ export function NotebookAiInput({
     attsRef.current.clear();
     setEditorText("");
     setCanSend(false);
+    notifyReferencedCells();
   }
 
   async function send() {
@@ -471,20 +572,36 @@ export function NotebookAiInput({
     }
     const draft = collectDraft();
     const text = draft.text.trim();
-    if (!text && draft.images.length === 0 && draft.files.length === 0) return;
+    if (
+      !text &&
+      draft.images.length === 0 &&
+      draft.files.length === 0 &&
+      draft.cells.length === 0
+    ) {
+      return;
+    }
 
-    // 附加的文本文件内容拼进消息正文；截图走独立的 images 字段发给后端。
+    // 引用单元格的输入与输出、附加的文本文件内容拼进消息正文；截图走独立的 images 字段。
+    const cellBlocks = draft.cells
+      .map(
+        (a) =>
+          `[引用单元格：${a.name}]\n--- 输入 ---\n\`\`\`${
+            a.cellLanguage ?? ""
+          }\n${a.cellInput ?? ""}\n\`\`\`\n--- 输出 ---\n\`\`\`\n${a.cellOutput ?? ""}\n\`\`\``
+      )
+      .join("\n\n");
     const fileBlocks = draft.files
       .map((a) => `[附加文件：${a.name}]\n\`\`\`\n${a.text}\n\`\`\``)
       .join("\n\n");
-    const outgoing = [text, fileBlocks].filter(Boolean).join("\n\n");
+    const outgoing = [text, cellBlocks, fileBlocks].filter(Boolean).join("\n\n");
 
     const userBubble: Bubble = {
       id: `u-${Date.now()}`,
       role: "user",
-      content: text || (draft.images.length ? "（见截图）" : "（见附加文件）"),
+      content: outgoing,
       images: draft.images,
       files: draft.files.map((a) => ({ name: a.name, size: a.size })),
+      cells: draft.cells.map((a) => ({ name: a.name })),
     };
     const history: AiChatMessage[] = [
       ...bubbles.map((b) => ({ role: b.role, content: b.content }) as AiChatMessage),
@@ -710,6 +827,9 @@ export function NotebookAiInput({
       if (bubble.files?.length) {
         lines.push(bubble.files.map((f) => `（附加文件：${f.name}）`).join(" "));
       }
+      if (bubble.cells?.length) {
+        lines.push(bubble.cells.map((c) => `（引用单元格：${c.name}）`).join(" "));
+      }
       lines.push("", bubble.content, "");
       if (bubble.code) {
         lines.push("```" + (bubble.codeLanguage || language), bubble.code, "```", "");
@@ -801,352 +921,391 @@ export function NotebookAiInput({
     );
   }
 
-  return (
-    <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
-      {sending && (
-        <div className="flex items-center justify-between border-b border-slate-100 px-4 py-1.5 text-[11px] text-violet-600">
-          <span className="flex items-center gap-1.5">
-            <Loader2 className="h-3 w-3 animate-spin" /> AI 正在流式写入单元…
-          </span>
-          <button
-            type="button"
-            onClick={stop}
-            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
-          >
-            <Square className="h-2.5 w-2.5" /> 停止
-          </button>
-        </div>
-      )}
+  /** 关闭浮层时同步输入 / 与「+」菜单状态。 */
+  function closeOverlay() {
+    setMenuOpen(false);
+    if (slashActive) setSlashDismissed(true);
+    setPermissionPicking(false);
+  }
 
-      {/* 命令面板（/ 或 + 唤起）：随输入卡片向上展开，宽度与输入框一致 */}
-      {panelVisible && (
-        <div className="max-h-72 overflow-y-auto border-b border-slate-100">
-          <div className="p-1.5">
-            {addRows.length > 0 && (
-              <>
-                <div className="px-2 pb-1 pt-1 text-[11px] text-slate-400">添加</div>
-                {addRows.map(renderSlashRow)}
-              </>
+  return (
+    <PopoverPrimitive.Root
+      open={panelVisible || permissionPicking}
+      onOpenChange={(open) => {
+        if (!open) closeOverlay();
+      }}
+    >
+      <PopoverPrimitive.Anchor asChild>
+        <div
+          ref={containerRef}
+          className={
+            bare
+              ? // bare 模式下嵌入统一底部面板：撑满面板高度，工具栏沉底。
+                "flex min-h-0 flex-1 flex-col"
+              : "rounded-xl border border-slate-200 bg-white shadow-sm"
+          }
+        >
+          {sending && (
+            <div className="flex items-center justify-between border-b border-slate-100 px-4 py-1.5 text-[11px] text-violet-600">
+              <span className="flex items-center gap-1.5">
+                <Loader2 className="h-3 w-3 animate-spin" /> AI 正在流式写入单元…
+              </span>
+              <button
+                type="button"
+                onClick={stop}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+              >
+                <Square className="h-2.5 w-2.5" /> 停止
+              </button>
+            </div>
+          )}
+
+          <div className="flex min-h-0 flex-1 flex-col px-4 py-3">
+            {pendingCommand === "goal" && (
+              <div className="mb-2 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-700">
+                目标录入中：Enter 保存（清空则删除），Esc 取消
+              </div>
             )}
-            {commandRows.length > 0 && (
-              <>
-                <div
-                  className={`px-2 pb-1 text-[11px] text-slate-400 ${
-                    addRows.length ? "pt-2" : "pt-1"
+            {/* 状态芯片：目标、计划模式（截图/文件已内嵌在文字行中） */}
+            {(goal || planMode) && (
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                {goal && (
+                  <span className="flex max-w-[280px] items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] text-amber-700">
+                    <Target className="h-3 w-3 shrink-0" />
+                    <span className="truncate" title={goal}>{goal}</span>
+                    <button
+                      type="button"
+                      title="清除目标"
+                      onClick={() => {
+                        setGoal("");
+                        toast.info("已清除任务目标");
+                      }}
+                      className="shrink-0 text-amber-400 hover:text-amber-600"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                )}
+                {planMode && (
+                  <span className="flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] text-violet-700">
+                    <CalendarDays className="h-3 w-3" /> 计划模式
+                    <button
+                      type="button"
+                      title="退出计划模式"
+                      onClick={() => setPlanMode(false)}
+                      className="text-violet-400 hover:text-violet-600"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                )}
+              </div>
+            )}
+            {/* 富文本输入区：文字与内嵌附件芯片混排，支持粘贴截图 */}
+            <div
+              ref={editorRef}
+              contentEditable
+              suppressContentEditableWarning
+              role="textbox"
+              aria-multiline="true"
+              aria-label="AI 输入框"
+              data-placeholder={
+                pendingCommand === "goal"
+                  ? "输入任务目标，Enter 保存，Esc 取消"
+                  : "发消息或创建任务，输入/调用指令"
+              }
+              onInput={onEditorInput}
+              onKeyDown={onKeyDown}
+              onPaste={onPaste}
+              onBlur={() => setMenuOpen(false)}
+              className="min-h-6 w-full flex-1 overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-sm leading-6 text-slate-700 outline-none empty:before:pointer-events-none empty:before:content-[attr(data-placeholder)] empty:before:text-slate-400"
+            />
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={onFilesPicked}
+            />
+            <div className="mt-1 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                {/* 「+」与输入 / 唤起同一命令面板 */}
+                <button
+                  type="button"
+                  title="添加上下文与指令（与输入 / 相同）"
+                  onMouseDown={(event) => {
+                    // 阻止编辑器失焦，保证面板开合与键盘导航正常
+                    event.preventDefault();
+                    setMenuOpen((open) => !open);
+                    if (menuOpen) setSlashDismissed(false);
+                  }}
+                  className={`flex h-7 w-7 items-center justify-center rounded-full border transition-colors ${
+                    menuOpen
+                      ? "border-blue-300 bg-blue-50 text-blue-600"
+                      : "border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-700"
                   }`}
                 >
-                  指令
-                </div>
-                {commandRows.map(renderSlashRow)}
-              </>
-            )}
-          </div>
-        </div>
-      )}
-      {/* /permission 二级选择：同样占满输入框宽度 */}
-      {permissionPicking && (
-        <div className="border-b border-slate-100">
-          <div className="p-1.5">
-            <div className="px-2 pb-1 pt-1 text-[11px] text-slate-400">
-              选择 AI 的项目权限范围
-            </div>
-            {AI_SCOPES.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setScope(item.id);
-                  setPermissionPicking(false);
-                  if (editorText.startsWith("/") && !editorText.includes(" ")) {
-                    setEditorContent("");
-                  }
-                  toast.success(`权限范围已切换：${item.label}`);
-                }}
-                className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-slate-600 hover:bg-slate-50"
-              >
-                {scope === item.id ? (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                ) : (
-                  <span className="h-3.5 w-3.5 shrink-0" />
-                )}
-                <span className={scope === item.id ? "font-medium text-slate-800" : ""}>
-                  {item.label}
-                </span>
-              </button>
-            ))}
-          </div>
-          <div className="border-t border-slate-100 px-3 py-1 text-[10px] text-slate-400">
-            Esc 取消
-          </div>
-        </div>
-      )}
-
-      <div className="px-4 py-3">
-        {pendingCommand === "goal" && (
-          <div className="mb-2 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-700">
-            目标录入中：Enter 保存（清空则删除），Esc 取消
-          </div>
-        )}
-        {/* 状态芯片：目标、计划模式（截图/文件已内嵌在文字行中） */}
-        {(goal || planMode) && (
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            {goal && (
-              <span className="flex max-w-[280px] items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] text-amber-700">
-                <Target className="h-3 w-3 shrink-0" />
-                <span className="truncate" title={goal}>{goal}</span>
-                <button
-                  type="button"
-                  title="清除目标"
-                  onClick={() => {
-                    setGoal("");
-                    toast.info("已清除任务目标");
-                  }}
-                  className="shrink-0 text-amber-400 hover:text-amber-600"
-                >
-                  <X className="h-3 w-3" />
+                  <Plus className="h-4 w-4" />
                 </button>
-              </span>
-            )}
-            {planMode && (
-              <span className="flex items-center gap-1 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] text-violet-700">
-                <CalendarDays className="h-3 w-3" /> 计划模式
-                <button
-                  type="button"
-                  title="退出计划模式"
-                  onClick={() => setPlanMode(false)}
-                  className="text-violet-400 hover:text-violet-600"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            )}
-          </div>
-        )}
-        {/* 富文本输入区：文字与内嵌附件芯片混排，支持粘贴截图 */}
-        <div
-          ref={editorRef}
-          contentEditable
-          suppressContentEditableWarning
-          role="textbox"
-          aria-multiline="true"
-          aria-label="AI 输入框"
-          data-placeholder={
-            pendingCommand === "goal"
-              ? "输入任务目标，Enter 保存，Esc 取消"
-              : "描述你想要的 Python / SQL 代码或分析逻辑，/ 唤起命令，可直接粘贴截图，Enter 发送，Shift+Enter 换行"
-          }
-          onInput={onEditorInput}
-          onKeyDown={onKeyDown}
-          onPaste={onPaste}
-          onBlur={() => setMenuOpen(false)}
-          className="max-h-48 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-sm leading-6 text-slate-700 outline-none empty:before:pointer-events-none empty:before:content-[attr(data-placeholder)] empty:before:text-slate-400"
-        />
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          className="hidden"
-          onChange={onFilesPicked}
-        />
-        <div className="mt-1 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            {/* 「+」与输入 / 唤起同一命令面板 */}
-            <button
-              type="button"
-              title="添加上下文与指令（与输入 / 相同）"
-              onMouseDown={(event) => {
-                // 阻止编辑器失焦，保证面板开合与键盘导航正常
-                event.preventDefault();
-                setMenuOpen((open) => !open);
-                if (menuOpen) setSlashDismissed(false);
-              }}
-              className={`flex h-7 w-7 items-center justify-center rounded-full border transition-colors ${
-                menuOpen
-                  ? "border-blue-300 bg-blue-50 text-blue-600"
-                  : "border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-700"
-              }`}
-            >
-              <Plus className="h-4 w-4" />
-            </button>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  title="设置 AI 的项目权限范围"
-                  className="flex h-7 items-center gap-1.5 rounded-md px-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-100"
-                >
-                  <Globe className="h-3.5 w-3.5 text-slate-500" />
-                  <span>{scopeItem.label}</span>
-                  <ChevronDown className="h-3 w-3 text-slate-400" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" side="top" className="w-40 text-xs">
-                <DropdownMenuLabel className="text-[11px] text-slate-400">
-                  项目权限范围
-                </DropdownMenuLabel>
-                <DropdownMenuSeparator />
-                {AI_SCOPES.map((item) => (
-                  <DropdownMenuItem
-                    key={item.id}
-                    onSelect={() => setScope(item.id)}
-                    className="flex items-center gap-2"
-                  >
-                    {/* 固定左侧勾选位，未选中时保留占位，保证各项文字左对齐 */}
-                    {scope === item.id ? (
-                      <Check className="h-4 w-4 shrink-0 text-emerald-600" />
-                    ) : (
-                      <span className="h-4 w-4 shrink-0" />
-                    )}
-                    <span className={scope === item.id ? "font-medium text-slate-800" : ""}>
-                      {item.label}
-                    </span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <PopoverPrimitive.Root
-              open={pickerOpen}
-              onOpenChange={(open) => {
-                setPickerOpen(open);
-                if (!open) setQuery("");
-              }}
-            >
-              <PopoverPrimitive.Trigger asChild>
-                <button
-                  type="button"
-                  title="选择模型"
-                  className="flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-slate-600 transition-colors hover:bg-slate-100"
-                >
-                  <span className="shrink-0 text-slate-500">模型</span>
-                  <span className="max-w-[180px] truncate font-medium text-slate-800">
-                    {modelLabel}
-                  </span>
-                  <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
-                </button>
-              </PopoverPrimitive.Trigger>
-              <PopoverPrimitive.Portal>
-                <PopoverPrimitive.Content
-                  align="end"
-                  side="top"
-                  sideOffset={6}
-                  className="z-50 w-72 rounded-lg border border-slate-200 bg-white p-1.5 shadow-lg outline-none"
-                >
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                    <Input
-                      value={query}
-                      onChange={(event) => setQuery(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" && modelGroups.length) {
-                          event.preventDefault();
-                          chooseModel(modelGroups[0].items[0].id);
-                          setPickerOpen(false);
-                        }
-                      }}
-                      placeholder="搜索模型..."
-                      className="h-8 border-slate-100 bg-slate-50 pl-8 text-xs focus-visible:ring-0"
-                    />
-                  </div>
-                  <div className="mt-1 max-h-72 overflow-y-auto">
-                    {modelGroups.length ? (
-                      modelGroups.map((group) => (
-                        <div key={group.provider}>
-                          <div className="border-b border-slate-100 px-2 pb-1 pt-1.5 text-[11px] text-slate-400">
-                            {group.provider}
-                          </div>
-                          {group.items.map((item) => {
-                            const active = model === item.id;
-                            return (
-                              <button
-                                key={item.id}
-                                type="button"
-                                onClick={() => {
-                                  chooseModel(item.id);
-                                  setPickerOpen(false);
-                                }}
-                                className={`flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs transition-colors hover:bg-slate-100 ${
-                                  active ? "text-slate-800" : "text-slate-600"
-                                }`}
-                              >
-                                <span
-                                  className={`truncate ${active ? "font-medium" : ""}`}
-                                >
-                                  {item.label}
-                                </span>
-                                {active && (
-                                  <Check className="ml-auto h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ))
-                    ) : (
-                      <div className="px-2 py-3 text-center text-[11px] leading-relaxed text-slate-400">
-                        {query ? (
-                          "未匹配到模型"
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      title="设置 AI 的项目权限范围"
+                      className="flex h-7 items-center gap-1.5 rounded-md px-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-100"
+                    >
+                      <Globe className="h-3.5 w-3.5 text-slate-500" />
+                      <span>{scopeItem.label}</span>
+                      <ChevronDown className="h-3 w-3 text-slate-400" />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" side="top" className="w-40 text-xs">
+                    <DropdownMenuLabel className="text-[11px] text-slate-400">
+                      项目权限范围
+                    </DropdownMenuLabel>
+                    <DropdownMenuSeparator />
+                    {AI_SCOPES.map((item) => (
+                      <DropdownMenuItem
+                        key={item.id}
+                        onSelect={() => setScope(item.id)}
+                        className="flex items-center gap-2"
+                      >
+                        {/* 固定左侧勾选位，未选中时保留占位，保证各项文字左对齐 */}
+                        {scope === item.id ? (
+                          <Check className="h-4 w-4 shrink-0 text-emerald-600" />
                         ) : (
-                          <>
-                            暂无可用模型
-                            <br />
-                            请先在「AI模型 → 模型管理」中添加
-                          </>
+                          <span className="h-4 w-4 shrink-0" />
+                        )}
+                        <span className={scope === item.id ? "font-medium text-slate-800" : ""}>
+                          {item.label}
+                        </span>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <PopoverPrimitive.Root
+                  open={pickerOpen}
+                  onOpenChange={(open) => {
+                    setPickerOpen(open);
+                    if (!open) setQuery("");
+                  }}
+                >
+                  <PopoverPrimitive.Trigger asChild>
+                    <button
+                      type="button"
+                      title="选择模型"
+                      className="flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-slate-600 transition-colors hover:bg-slate-100"
+                    >
+                      <span className="shrink-0 text-slate-500">模型</span>
+                      <span className="max-w-[180px] truncate font-medium text-slate-800">
+                        {modelLabel}
+                      </span>
+                      <ChevronDown className="h-3 w-3 shrink-0 text-slate-400" />
+                    </button>
+                  </PopoverPrimitive.Trigger>
+                  <PopoverPrimitive.Portal>
+                    <PopoverPrimitive.Content
+                      align="end"
+                      side="top"
+                      sideOffset={6}
+                      className="z-50 w-72 rounded-lg border border-slate-200 bg-white p-1.5 shadow-lg outline-none"
+                    >
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                        <Input
+                          value={query}
+                          onChange={(event) => setQuery(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && modelGroups.length) {
+                              event.preventDefault();
+                              chooseModel(modelGroups[0].items[0].id);
+                              setPickerOpen(false);
+                            }
+                          }}
+                          placeholder="搜索模型..."
+                          className="h-8 border-slate-100 bg-slate-50 pl-8 text-xs focus-visible:ring-0"
+                        />
+                      </div>
+                      <div className="mt-1 max-h-72 overflow-y-auto">
+                        {modelGroups.length ? (
+                          modelGroups.map((group) => (
+                            <div key={group.provider}>
+                              <div className="border-b border-slate-100 px-2 pb-1 pt-1.5 text-[11px] text-slate-400">
+                                {group.provider}
+                              </div>
+                              {group.items.map((item) => {
+                                const active = model === item.id;
+                                return (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    onClick={() => {
+                                      chooseModel(item.id);
+                                      setPickerOpen(false);
+                                    }}
+                                    className={`flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs transition-colors hover:bg-slate-100 ${
+                                      active ? "text-slate-800" : "text-slate-600"
+                                    }`}
+                                  >
+                                    <span
+                                      className={`truncate ${active ? "font-medium" : ""}`}
+                                    >
+                                      {item.label}
+                                    </span>
+                                    {active && (
+                                      <Check className="ml-auto h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ))
+                        ) : (
+                          <div className="px-2 py-3 text-center text-[11px] leading-relaxed text-slate-400">
+                            {query ? (
+                              "未匹配到模型"
+                            ) : (
+                              <>
+                                暂无可用模型
+                                <br />
+                                请先在「AI模型 → 模型管理」中添加
+                              </>
+                            )}
+                          </div>
                         )}
                       </div>
-                    )}
-                  </div>
-                </PopoverPrimitive.Content>
-              </PopoverPrimitive.Portal>
-            </PopoverPrimitive.Root>
-            {sending ? (
-              <button
-                type="button"
-                title="停止生成"
-                onClick={stop}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-600 text-white transition-colors hover:bg-slate-700"
-              >
-                <Square className="h-3.5 w-3.5" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                title="发送"
-                disabled={!canSend || pendingCommand === "goal"}
-                onClick={() => void send()}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-500 text-white transition-colors hover:bg-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <ArrowUp className="h-4 w-4" />
-              </button>
-            )}
+                    </PopoverPrimitive.Content>
+                  </PopoverPrimitive.Portal>
+                </PopoverPrimitive.Root>
+                {sending ? (
+                  <button
+                    type="button"
+                    title="停止生成"
+                    onClick={stop}
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-600 text-white transition-colors hover:bg-slate-700"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    title="发送"
+                    disabled={!canSend || pendingCommand === "goal"}
+                    onClick={() => void send()}
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-500 text-white transition-colors hover:bg-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <ArrowUp className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
+          {/* 图片预览灯箱：输入行芯片与气泡中的截图均可点开 */}
+          {previewSrc && (
+            <div
+              className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-6"
+              onClick={() => setPreviewSrc(null)}
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={previewSrc}
+                alt="截图预览"
+                className="max-h-[85vh] max-w-[90vw] rounded-lg shadow-2xl"
+                onClick={(event) => event.stopPropagation()}
+              />
+              <button
+                type="button"
+                title="关闭预览"
+                onClick={() => setPreviewSrc(null)}
+                className="absolute right-5 top-5 rounded-full bg-white/10 p-2 text-white transition-colors hover:bg-white/20"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+          )}
         </div>
-      </div>
-      {/* 图片预览灯箱：输入行芯片与气泡中的截图均可点开 */}
-      {previewSrc && (
-        <div
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-6"
-          onClick={() => setPreviewSrc(null)}
+      </PopoverPrimitive.Anchor>
+
+      {/* 命令面板（/ 或 + 唤起）与 /permission 二级选择：浮于输入框上方，不挤压输入区与工具栏 */}
+      <PopoverPrimitive.Portal>
+        <PopoverPrimitive.Content
+          side="top"
+          align="start"
+          sideOffset={8}
+          collisionPadding={8}
+          onOpenAutoFocus={(event) => event.preventDefault()}
+          onCloseAutoFocus={(event) => event.preventDefault()}
+          onFocusOutside={(event) => event.preventDefault()}
+          onInteractOutside={(event) => {
+            if (
+              event.target instanceof Node &&
+              containerRef.current?.contains(event.target)
+            ) {
+              event.preventDefault();
+            }
+          }}
+          className="z-50 max-h-72 w-[var(--radix-popover-trigger-width)] overflow-y-auto rounded-lg border border-slate-200 bg-white p-1.5 shadow-lg outline-none"
         >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={previewSrc}
-            alt="截图预览"
-            className="max-h-[85vh] max-w-[90vw] rounded-lg shadow-2xl"
-            onClick={(event) => event.stopPropagation()}
-          />
-          <button
-            type="button"
-            title="关闭预览"
-            onClick={() => setPreviewSrc(null)}
-            className="absolute right-5 top-5 rounded-full bg-white/10 p-2 text-white transition-colors hover:bg-white/20"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-      )}
-    </div>
+          {permissionPicking ? (
+            <div>
+              <div className="px-2 pb-1 pt-1 text-[11px] text-slate-400">
+                选择 AI 的项目权限范围
+              </div>
+              {AI_SCOPES.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setScope(item.id);
+                    setPermissionPicking(false);
+                    if (editorText.startsWith("/") && !editorText.includes(" ")) {
+                      setEditorContent("");
+                    }
+                    toast.success(`权限范围已切换：${item.label}`);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-slate-600 hover:bg-slate-50"
+                >
+                  {scope === item.id ? (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                  ) : (
+                    <span className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span className={scope === item.id ? "font-medium text-slate-800" : ""}>
+                    {item.label}
+                  </span>
+                </button>
+              ))}
+              <div className="border-t border-slate-100 px-3 py-1 text-[10px] text-slate-400">
+                Esc 取消
+              </div>
+            </div>
+          ) : (
+            <>
+              {addRows.length > 0 && (
+                <>
+                  <div className="px-2 pb-1 pt-1 text-[11px] text-slate-400">添加</div>
+                  {addRows.map(renderSlashRow)}
+                </>
+              )}
+              {commandRows.length > 0 && (
+                <>
+                  <div
+                    className={`px-2 pb-1 text-[11px] text-slate-400 ${
+                      addRows.length ? "pt-2" : "pt-1"
+                    }`}
+                  >
+                    指令
+                  </div>
+                  {commandRows.map(renderSlashRow)}
+                </>
+              )}
+            </>
+          )}
+        </PopoverPrimitive.Content>
+      </PopoverPrimitive.Portal>
+    </PopoverPrimitive.Root>
   );
 }

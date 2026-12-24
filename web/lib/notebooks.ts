@@ -1,5 +1,6 @@
 import { api, ApiError, API_BASE, getToken } from "@/lib/api";
 import type { DataSourceOption } from "@/lib/data-sources";
+import { normalizeAnsiText } from "@/lib/ansi-stream";
 
 export function errMsg(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -95,6 +96,87 @@ export interface NotebookCell {
   aiGenerated?: boolean;
   startedAt?: string;
   durationMs?: number;
+}
+
+/** 截断长文本用于 AI 上下文，避免单元格输出过大撑爆请求。 */
+function truncateForContext(text: string, maxChars: number): string {
+  return text.length > maxChars
+    ? `${text.slice(0, maxChars)}\n…（内容较长，已截断到前 ${maxChars} 字符）`
+    : text;
+}
+
+/** 去掉终端 ANSI 颜色控制码，便于作为纯文本送入 AI 上下文。 */
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
+}
+
+/** 把单元输出（Python 流/结果/报错、SQL 表格或报错）整理为纯文本。 */
+export function formatCellOutput(cell: NotebookCell, maxChars = 12_000): string {
+  const parts: string[] = [];
+  for (const out of cell.outputs ?? []) {
+    if (out.output_type === "stream" && out.text) {
+      parts.push(stripAnsi(out.text));
+    } else if (out.output_type === "execute_result" && out.text) {
+      parts.push(stripAnsi(out.text));
+    } else if (out.output_type === "error") {
+      parts.push(`${out.ename ?? "Error"}: ${out.evalue ?? ""}`);
+      if (out.traceback) parts.push(stripAnsi(out.traceback));
+    }
+  }
+  if (cell.language === "sql" && cell.sqlResult) {
+    const result = cell.sqlResult;
+    if (!result.ok) {
+      parts.push(
+        `SQL 执行失败（${result.error?.stage ?? "unknown"}）：${
+          result.error?.message ?? "未知错误"
+        }`
+      );
+    } else {
+      const header = result.columns.join("\t");
+      const body = result.rows
+        .slice(0, 50)
+        .map((row) =>
+          row.map((value) => (value === null ? "NULL" : String(value))).join("\t")
+        )
+        .join("\n");
+      parts.push([header, body].filter(Boolean).join("\n") || "查询成功，无返回列");
+      if (result.rows.length > 50) {
+        parts.push(`…（共 ${result.row_count} 行，仅展示前 50 行）`);
+      } else if (result.truncated) {
+        parts.push(`…（结果已截断，共 ${result.row_count} 行）`);
+      }
+    }
+  }
+  const joined = parts.join("\n").trim();
+  return joined ? truncateForContext(joined, maxChars) : "（无输出）";
+}
+
+/** 单元引用（点击单元 AI 图标后在输入框生成的上下文芯片）。 */
+export interface CellReference {
+  cellId: string;
+  label: string;
+  language: CellLanguage;
+  input: string;
+  output: string;
+}
+
+export function buildCellReference(
+  cell: NotebookCell,
+  index: number
+): CellReference {
+  const languageLabel =
+    cell.language === "python"
+      ? "Python"
+      : cell.language === "sql"
+        ? "SQL"
+        : "Markdown";
+  return {
+    cellId: cell.id,
+    label: `单元 ${index} · ${languageLabel}`,
+    language: cell.language,
+    input: truncateForContext(cell.source.trim() || "（空）", 12_000),
+    output: formatCellOutput(cell),
+  };
 }
 
 /** 兼容旧版 lineAnnotations 数据，统一取出高亮行号。 */
@@ -386,82 +468,7 @@ export function runPython(notebookId: number, code: string, signal?: AbortSignal
 
 /** 按终端语义解析 \r 与 ANSI 控制序列，使 tqdm / rich 进度条在输出区原地刷新。 */
 export function normalizeStreamText(text: string): string {
-  const lines: string[] = [""];
-  let row = 0;
-  let col = 0;
-  const ensureRow = () => {
-    while (lines.length <= row) lines.push("");
-  };
-  const putChar = (ch: string) => {
-    ensureRow();
-    const line = lines[row];
-    lines[row] = line.slice(0, col).padEnd(col, " ") + ch + line.slice(col + 1);
-    col += 1;
-  };
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === "\r") {
-      col = 0;
-      continue;
-    }
-    if (ch === "\n") {
-      row += 1;
-      col = 0;
-      ensureRow();
-      continue;
-    }
-    if (ch === "\b") {
-      col = Math.max(0, col - 1);
-      continue;
-    }
-    if (ch === "\u001b" && text[i + 1] === "[") {
-      let j = i + 2;
-      while (j < text.length && !/[A-Za-z@~]/.test(text[j])) j += 1;
-      if (j >= text.length) break;
-      const body = text.slice(i + 2, j);
-      const final = text[j];
-      const param = (fallback = 1) => {
-        const match = body.match(/\d+/);
-        return match ? Number(match[1]) : fallback;
-      };
-      ensureRow();
-      if (final === "A") {
-        row = Math.max(0, row - param());
-        col = Math.min(col, lines[row].length);
-      } else if (final === "B") {
-        row += param();
-        ensureRow();
-      } else if (final === "C") {
-        col += param();
-      } else if (final === "D") {
-        col = Math.max(0, col - param());
-      } else if (final === "G") {
-        col = Math.max(0, param(1) - 1);
-      } else if (final === "K") {
-        const mode = body.split(";").pop() ?? "0";
-        if (mode === "2") {
-          lines[row] = "";
-        } else if (mode === "1") {
-          lines[row] = " ".repeat(col);
-        } else {
-          lines[row] =
-            lines[row].slice(0, col) +
-            " ".repeat(Math.max(0, lines[row].length - col));
-        }
-      } else if (final === "J" && (body === "2" || body === "3")) {
-        lines.length = 0;
-        lines.push("");
-        row = 0;
-        col = 0;
-      }
-      // 其余 CSI 序列（颜色 m、光标显隐 ?25l/?25h 等）直接忽略。
-      i = j;
-      continue;
-    }
-    if (ch === "\u001b") continue;
-    putChar(ch);
-  }
-  return lines.join("\n");
+  return normalizeAnsiText(text);
 }
 
 /** 流式执行 Python 单元：逐块回调 stdout/stderr，最后返回执行结果。 */
@@ -558,6 +565,14 @@ export function completePython(
 export function interruptPython(notebookId: number) {
   return api<{ interrupted: boolean }>(
     `/api/notebooks/${notebookId}/interrupt`,
+    { method: "POST" }
+  );
+}
+
+/** 重启指定笔记的 Python 内核（清空会话变量，下次运行时重新拉起内核）。 */
+export function restartPython(notebookId: number) {
+  return api<{ restarted: boolean }>(
+    `/api/notebooks/${notebookId}/restart`,
     { method: "POST" }
   );
 }

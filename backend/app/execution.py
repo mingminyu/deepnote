@@ -550,6 +550,18 @@ def interrupt_python(notebook_id: int) -> bool:
         return False
 
 
+def restart_python(notebook_id: int) -> bool:
+    """Restart a notebook's Python kernel (clears in-memory variables).
+
+    Terminates the persistent runner; the next execution lazily spawns a fresh
+    kernel. Returns ``True`` when a live session was stopped.
+    """
+    with _SESSION_LOCK:
+        existed = notebook_id in _SESSIONS
+    _stop_session(notebook_id)
+    return existed
+
+
 def stop_session(notebook_id: int) -> None:
     """Terminate the Python session belonging to one notebook."""
     _stop_session(notebook_id)
