@@ -17,6 +17,7 @@ const MONACO_LANGUAGE: Record<CellLanguage, string> = {
   python: "python",
   sql: "sql",
   markdown: "markdown",
+  media: "plaintext",
 };
 
 // --------------------------------------------------------------------------- //

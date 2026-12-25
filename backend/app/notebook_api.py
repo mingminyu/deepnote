@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import uuid
@@ -19,8 +20,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse, StreamingResponse
 
 # Shared helpers are defined by api.py before this module is imported.
 from .api import (
@@ -31,7 +32,7 @@ from .api import (
     require,
 )
 from .auth import decode_token
-from .db import connect, now_iso
+from .db import DB_PATH, connect, now_iso
 from .execution import (
     _jupyter_kernelspecs,
     _resolve_interpreter,
@@ -388,7 +389,121 @@ def _validate_kernel(kernel: str) -> str:
     raise HTTPException(status_code=400, detail="所选内核不可用，请重新选择")
 
 
+# --------------------------------------------------------------------------- //
+# Media cells: local upload + authenticated playback
+# --------------------------------------------------------------------------- //
+# Single `media` cell type covers both audio and video; the kind is derived from
+# the file extension (or optional explicit override) on the client.
+MEDIA_DIR = Path(
+    os.getenv(
+        "DEEPNOTE_MEDIA_DIR",
+        str(DB_PATH.parent / "notebook_media"),
+    )
+)
+MAX_MEDIA_BYTES = 100 * 1024 * 1024  # 100 MB
+MEDIA_EXTENSIONS: dict[str, tuple[str, str]] = {
+    ".mp3": ("audio", "audio/mpeg"),
+    ".wav": ("audio", "audio/wav"),
+    ".ogg": ("audio", "audio/ogg"),
+    ".weba": ("audio", "audio/webm"),
+    ".m4a": ("audio", "audio/mp4"),
+    ".aac": ("audio", "audio/aac"),
+    ".flac": ("audio", "audio/flac"),
+    ".opus": ("audio", "audio/opus"),
+    ".mp4": ("video", "video/mp4"),
+    ".webm": ("video", "video/webm"),
+    ".ogv": ("video", "video/ogg"),
+    ".mov": ("video", "video/quicktime"),
+    ".m4v": ("video", "video/mp4"),
+}
+MEDIA_FILENAME_RE = re.compile(
+    r"^[a-f0-9]{32}\.(" + "|".join(ext.lstrip(".") for ext in MEDIA_EXTENSIONS) + r")$"
+)
+
+
 # Static paths must be declared before /notebooks/{notebook_id}.
+@router.get("/notebooks/media/{filename}")
+def get_notebook_media(
+    filename: str,
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Serve an uploaded media file to any logged-in user.
+
+    Filenames are random UUIDs and cannot be enumerated. Keeping playback
+    accessible by login (rather than tying it to one notebook id) lets shared,
+    duplicated and version-restored notebooks keep their media working.
+    """
+    if not MEDIA_FILENAME_RE.fullmatch(filename):
+        raise HTTPException(status_code=404, detail="媒体文件不存在")
+    path = MEDIA_DIR / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="媒体文件不存在")
+    ext = path.suffix.lower()
+    _, mime = MEDIA_EXTENSIONS[ext]
+    return FileResponse(path, media_type=mime)
+
+
+@router.post("/notebooks/{notebook_id}/media")
+async def upload_notebook_media(
+    notebook_id: int,
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
+):
+    """Upload a local audio/video file for a media cell and return its URL."""
+    with connect() as conn:
+        row, _ = _accessible_notebook(conn, notebook_id, user["id"], "edit")
+        _ensure_notebook_editable(conn, row)
+
+    original = Path(file.filename or "").name.strip()
+    ext = Path(original).suffix.lower()
+    content_type = (file.content_type or "").lower()
+    # Browsers tag WebM/Ogg audio with an audio/* MIME type; pick a matching
+    # extension so the stored filename alone identifies the player element.
+    if ext == ".webm" and content_type.startswith("audio/"):
+        ext = ".weba"
+    elif ext == ".ogg" and content_type.startswith("video/"):
+        ext = ".ogv"
+    if ext not in MEDIA_EXTENSIONS:
+        allowed = "、".join(sorted(MEDIA_EXTENSIONS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的媒体格式，请使用：{allowed}",
+        )
+    kind, mime = MEDIA_EXTENSIONS[ext]
+    stored_name = f"{uuid.uuid4().hex}{ext}"
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = MEDIA_DIR / f".{stored_name}.part"
+    size = 0
+    try:
+        with tmp_path.open("wb") as target:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_MEDIA_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="媒体文件不能超过 100 MB",
+                    )
+                target.write(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="媒体文件为空")
+        shutil.move(str(tmp_path), str(MEDIA_DIR / stored_name))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+    return {
+        "url": f"/api/notebooks/media/{stored_name}",
+        "name": original or stored_name,
+        "size": size,
+        "mime": mime,
+        "kind": kind,
+    }
+
+
 @router.get("/notebooks/kernels")
 def list_analysis_kernels(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),

@@ -50,7 +50,18 @@ export interface CellComment {
   createdAt: string;
 }
 
-export type CellLanguage = "python" | "sql" | "markdown";
+export type CellLanguage = "python" | "sql" | "markdown" | "media";
+
+/** 媒体单元：自动按扩展名 / MIME 判断音频或视频，也可手动指定。 */
+export type MediaKind = "auto" | "audio" | "video";
+
+export interface MediaUploadResult {
+  url: string;
+  name: string;
+  size: number;
+  mime: string;
+  kind: "audio" | "video";
+}
 
 export interface CellOutput {
   output_type: "stream" | "error" | "execute_result";
@@ -94,6 +105,14 @@ export interface NotebookCell {
   tags?: string[];
   /** AI 生成的单元（含 AI 解读的 Markdown 单元、生成的 Python / SQL 单元），头部显示 AI 标识。 */
   aiGenerated?: boolean;
+  /** 媒体单元：媒体元素类型（默认自动识别）。 */
+  mediaKind?: MediaKind;
+  /** 媒体单元：来源方式（本地上传 / 外部 URL）。 */
+  mediaSource?: "upload" | "url";
+  /** 媒体单元：原始文件名（本地上传时保存）。 */
+  mediaName?: string;
+  /** 媒体单元：文件字节数（本地上传时保存）。 */
+  mediaSize?: number;
   startedAt?: string;
   durationMs?: number;
 }
@@ -147,6 +166,13 @@ export function formatCellOutput(cell: NotebookCell, maxChars = 12_000): string 
       }
     }
   }
+  if (cell.language === "media") {
+    const target = cell.mediaName || cell.source.trim();
+    return truncateForContext(
+      target ? `媒体单元（${resolveMediaKind(cell) === "audio" ? "音频" : "视频"}）：${target}` : "（未设置媒体）",
+      maxChars
+    );
+  }
   const joined = parts.join("\n").trim();
   return joined ? truncateForContext(joined, maxChars) : "（无输出）";
 }
@@ -169,7 +195,9 @@ export function buildCellReference(
       ? "Python"
       : cell.language === "sql"
         ? "SQL"
-        : "Markdown";
+        : cell.language === "media"
+          ? "媒体"
+          : "Markdown";
   return {
     cellId: cell.id,
     label: `单元 ${index} · ${languageLabel}`,
@@ -330,7 +358,83 @@ export function newCell(language: CellLanguage = "python"): NotebookCell {
     comments: [],
     highlightLines: [],
     tags: [],
+    ...(language === "media" ? { mediaKind: "auto" as MediaKind } : {}),
   };
+}
+
+/** 媒体文件扩展名 → 音频 / 视频。 */
+export const MEDIA_EXTENSION_KIND: Record<string, "audio" | "video"> = {
+  ".mp3": "audio",
+  ".wav": "audio",
+  ".ogg": "audio",
+  ".weba": "audio",
+  ".m4a": "audio",
+  ".aac": "audio",
+  ".flac": "audio",
+  ".opus": "audio",
+  ".mp4": "video",
+  ".webm": "video",
+  ".ogv": "video",
+  ".mov": "video",
+  ".m4v": "video",
+};
+
+export const MEDIA_ACCEPT =
+  "audio/*,video/*,.mp3,.wav,.ogg,.weba,.m4a,.aac,.flac,.opus,.mp4,.webm,.ogv,.mov,.m4v";
+
+const UPLOAD_MEDIA_URL_RE =
+  /^\/api\/notebooks\/media\/[a-f0-9]{32}\.(mp3|wav|ogg|weba|m4a|aac|flac|opus|mp4|webm|ogv|mov|m4v)$/i;
+
+/** 校验媒体地址协议，只允许本地上传资源、http(s) 与 data:audio/video。 */
+export function isAllowedMediaUrl(value: string): boolean {
+  const url = value.trim();
+  if (UPLOAD_MEDIA_URL_RE.test(url)) return true;
+  if (/^data:(audio|video)\/[a-z0-9.+-]+;base64,/i.test(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** 根据来源与文件名推断音频 / 视频；无法判断时按视频渲染（video 也能播放音频）。 */
+export function detectMediaKindFromUrl(url: string): "audio" | "video" | null {
+  const clean = url.trim().split(/[?#]/, 1)[0].toLowerCase();
+  const dot = clean.lastIndexOf(".");
+  if (dot < 0) return null;
+  return MEDIA_EXTENSION_KIND[clean.slice(dot)] ?? null;
+}
+
+export function resolveMediaKind(cell: NotebookCell): "audio" | "video" {
+  if (cell.mediaKind === "audio" || cell.mediaKind === "video") return cell.mediaKind;
+  return detectMediaKindFromUrl(cell.source) ?? "video";
+}
+
+/** 浏览器 <audio>/<video> 无法设置 Authorization 头，播放本地资源时附加当前 token。 */
+export function mediaPlaybackUrl(source: string): string {
+  const url = source.trim();
+  if (!UPLOAD_MEDIA_URL_RE.test(url)) return url;
+  const token = getToken();
+  if (!token) return url;
+  return `${url}?token=${encodeURIComponent(token)}`;
+}
+
+export function formatMediaSize(size?: number): string {
+  if (size == null || Number.isNaN(size)) return "";
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** 上传本地音频 / 视频文件，返回可直接存入 cell.source 的媒体地址。 */
+export function uploadNotebookMedia(notebookId: number, file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  return api<MediaUploadResult>(`/api/notebooks/${notebookId}/media`, {
+    method: "POST",
+    body: form,
+  });
 }
 
 /** 汇总笔记内所有单元标签及出现次数（按使用频次降序、名称升序）。 */

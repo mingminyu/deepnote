@@ -55,6 +55,7 @@ import type { DataSourceOption } from "@/lib/data-sources";
 import { SqlResultTable } from "@/components/sql-result-table";
 import { AnsiStreamOutput } from "@/components/ansi-stream-output";
 import { ZensicalMarkdown } from "@/components/zensical-markdown";
+import { NotebookMediaCell } from "@/components/notebook-media-cell";
 
 const NotebookCodeEditor = dynamic(() => import("./notebook-code-editor"), {
   ssr: false,
@@ -375,6 +376,12 @@ const INSERT_BLOCKS: {
     desc: "查询数据库、DataFrame 或 CSV 文件",
     keywords: "sql 查询 数据库 impala hive",
   },
+  {
+    language: "media",
+    title: "媒体",
+    desc: "音频 / 视频，支持本地文件或 URL",
+    keywords: "media 媒体 音频 视频 audio video 本地 上传 url 链接",
+  },
 ];
 
 function InsertDivider({
@@ -659,6 +666,7 @@ export function NotebookCell({
   // 重新运行（含排队中）时立即隐藏旧状态，待本次执行结束后再展示。Markdown 单元不执行。
   const hasRun =
     cell.language !== "markdown" &&
+    cell.language !== "media" &&
     cell.executionCount != null &&
     !running &&
     !queued;
@@ -685,7 +693,7 @@ export function NotebookCell({
           event.preventDefault();
           event.stopPropagation();
           if (cell.language === "markdown") setMarkdownMode("preview");
-          else onRun();
+          else if (cell.language !== "media") onRun();
         }
       }}
     >
@@ -740,40 +748,42 @@ export function NotebookCell({
         <div
           className={`absolute -top-3.5 right-[3.75rem] z-30 flex h-8 items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 shadow-md [&_button_svg]:size-3.5 ${quickToolbarVisible}`}
         >
-          <Button
-            variant="ghost"
-            size="icon"
-            className={
-              running
-                ? "h-7 w-7 text-rose-600 hover:bg-rose-50"
-                : "h-7 w-7 text-emerald-600 hover:bg-emerald-50"
-            }
-            title={
-              running
-                ? "停止运行"
-                : queued
-                  ? "排队等待中"
+          {cell.language !== "media" && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className={
+                running
+                  ? "h-7 w-7 text-rose-600 hover:bg-rose-50"
+                  : "h-7 w-7 text-emerald-600 hover:bg-emerald-50"
+              }
+              title={
+                running
+                  ? "停止运行"
+                  : queued
+                    ? "排队等待中"
+                    : cell.language === "markdown"
+                      ? "运行并渲染预览 (⌘/Ctrl+Enter)"
+                      : "运行单元 (⌘/Ctrl+Enter)"
+              }
+              disabled={queued}
+              onClick={
+                running
+                  ? onStop
                   : cell.language === "markdown"
-                    ? "运行并渲染预览 (⌘/Ctrl+Enter)"
-                    : "运行单元 (⌘/Ctrl+Enter)"
-            }
-            disabled={queued}
-            onClick={
-              running
-                ? onStop
-                : cell.language === "markdown"
-                  ? () => setMarkdownMode("preview")
-                  : onRun
-            }
-          >
-            {running ? (
-              <Square className="h-3.5 w-3.5" fill="currentColor" />
-            ) : queued ? (
-              <Hourglass className="h-3.5 w-3.5 text-amber-500" />
-            ) : (
-              <Play className="h-3.5 w-3.5" />
-            )}
-          </Button>
+                    ? () => setMarkdownMode("preview")
+                    : onRun
+              }
+            >
+              {running ? (
+                <Square className="h-3.5 w-3.5" fill="currentColor" />
+              ) : queued ? (
+                <Hourglass className="h-3.5 w-3.5 text-amber-500" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon"
@@ -953,6 +963,7 @@ export function NotebookCell({
                 <SelectItem value="python">Python</SelectItem>
                 <SelectItem value="sql">SQL</SelectItem>
                 <SelectItem value="markdown">Markdown</SelectItem>
+                <SelectItem value="media">媒体</SelectItem>
               </SelectContent>
             </Select>
             {cell.aiGenerated && (
@@ -1164,6 +1175,13 @@ export function NotebookCell({
                 }
               />
             </div>
+          ) : cell.language === "media" ? (
+            <NotebookMediaCell
+              cell={cell}
+              notebookId={notebookId}
+              locked={locked}
+              onChange={onChange}
+            />
           ) : (
             <div
               className={`cursor-text border-t border-slate-100 px-1 pt-1 ${

@@ -750,13 +750,19 @@ export default function NotebookWorkspace() {
     }, 1600);
   }
 
-  /** AI 代码写入目标：最近聚焦的代码单元，否则第一个 Python / SQL 单元（跳过 Markdown）。 */
+  /** AI 代码写入目标：最近聚焦的代码单元，否则第一个 Python / SQL 单元（跳过 Markdown 与媒体）。 */
   function aiTargetCell(): NotebookCell | undefined {
     if (!notebook || notebook.cells.length === 0) return undefined;
     return (
       notebook.cells.find(
-        (cell) => cell.id === focusedCellId && cell.language !== "markdown"
-      ) ?? notebook.cells.find((cell) => cell.language !== "markdown")
+        (cell) =>
+          cell.id === focusedCellId &&
+          cell.language !== "markdown" &&
+          cell.language !== "media"
+      ) ??
+      notebook.cells.find(
+        (cell) => cell.language !== "markdown" && cell.language !== "media"
+      )
     );
   }
 
@@ -984,7 +990,7 @@ export default function NotebookWorkspace() {
   async function executeCell(cellId: string) {
     const current = notebookRef.current;
     const cell = current?.cells.find((item) => item.id === cellId);
-    if (!current || !cell || cell.language === "markdown") return;
+    if (!current || !cell || cell.language === "markdown" || cell.language === "media") return;
     if (!cell.source.trim()) {
       toast.error("单元内容为空，请先输入代码");
       return;
@@ -1103,12 +1109,12 @@ export default function NotebookWorkspace() {
     pumpQueue();
   }
 
-  /** 自上而下按文档顺序串行运行所有代码单元（跳过 Markdown）。 */
+  /** 自上而下按文档顺序串行运行所有代码单元（跳过 Markdown 与媒体）。 */
   function runAllCells() {
     const current = notebookRef.current;
     if (!current) return;
     for (const cell of current.cells) {
-      if (cell.language === "markdown") continue;
+      if (cell.language === "markdown" || cell.language === "media") continue;
       runCell(cell.id);
     }
   }

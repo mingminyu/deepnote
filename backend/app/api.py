@@ -87,13 +87,21 @@ def public_user(row: Any) -> dict[str, Any]:
     }
 
 
-def current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+def current_user(
+    authorization: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+) -> dict[str, Any]:
     from .auth import decode_token
 
-    if not authorization or not authorization.lower().startswith("bearer "):
+    # <audio>/<video> src cannot carry an Authorization header; allow a
+    # short-lived query token fallback (same token as the WebSocket endpoint).
+    if authorization and authorization.lower().startswith("bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+    elif token:
+        raw_token = token.strip()
+    else:
         raise HTTPException(status_code=401, detail="未登录或登录已失效")
-    token = authorization.split(" ", 1)[1].strip()
-    user_id = decode_token(token)
+    user_id = decode_token(raw_token)
     if user_id is None:
         raise HTTPException(status_code=401, detail="登录已过期，请重新登录")
     with connect() as conn:

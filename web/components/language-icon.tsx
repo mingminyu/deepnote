@@ -77,6 +77,37 @@ export function MarkdownIcon({ className }: { className?: string }) {
   );
 }
 
+/** 媒体单元图标（青绿色播放器），同时代表音频与视频。 */
+export function MediaIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={`size-4 shrink-0 ${className ?? ""}`}
+      role="img"
+      aria-label="媒体"
+    >
+      <rect
+        x="2"
+        y="4.5"
+        width="20"
+        height="15"
+        rx="2.5"
+        fill="none"
+        stroke="#0d9488"
+        strokeWidth="1.7"
+      />
+      <path d="M10 9.2 15.2 12 10 14.8V9.2Z" fill="#0d9488" />
+      <path
+        d="M5 8v8"
+        fill="none"
+        stroke="#0d9488"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 export function LanguageIcon({
   language,
   className,
@@ -86,5 +117,6 @@ export function LanguageIcon({
 }) {
   if (language === "python") return <PythonIcon className={className} />;
   if (language === "markdown") return <MarkdownIcon className={className} />;
+  if (language === "media") return <MediaIcon className={className} />;
   return <DatabaseCogIcon className={`size-4 shrink-0 text-sky-500 ${className ?? ""}`} />;
 }

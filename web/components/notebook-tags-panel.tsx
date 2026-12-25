@@ -124,7 +124,10 @@ export function NotebookTagsPanel({
           </div>
           <div className="zm-toc-tags-cells">
             {filteredCells.map(({ cell, index }) => {
-              const label = cell.source.trim().split("\n")[0] || "空单元";
+              const label =
+                cell.language === "media"
+                  ? cell.mediaName || (cell.source.trim() ? "媒体单元" : "空媒体单元")
+                  : cell.source.trim().split("\n")[0] || "空单元";
               return (
                 <button
                   key={cell.id}
