@@ -15,7 +15,7 @@ import {
   Save,
   Settings,
   Square,
-  SquareTerminal,
+  Upload,
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -75,6 +75,8 @@ import {
 } from "@/components/notebook-bottom-dock";
 import { NotebookCell as CellView } from "@/components/notebook-cell";
 import { NotebookShareDialog } from "@/components/notebook-share-dialog";
+import { UploadTemplateDialog } from "@/components/notebook-template-manager";
+import { ReferenceSaveDialog } from "@/components/reference-save-dialog";
 import { NotebookSidebar } from "@/components/notebook-sidebar";
 import { NotebookTabs, type OpenTab } from "@/components/notebook-tabs";
 import { useConfirm } from "@/components/confirm-dialog";
@@ -108,12 +110,13 @@ function hasNotebookPermission(
 const AUTO_SAVE_IDLE_MS = 1_000;
 
 export default function NotebookWorkspace() {
-  const { data: session } = useSession();
+  const { data: session, can } = useSession();
   const user = session.user;
   const [tree, setTree] = React.useState<TreePayload>(DEFAULT_TREE);
   const [sharedNotebooks, setSharedNotebooks] = React.useState<SharedNotebook[]>([]);
   const [shareOpen, setShareOpen] = React.useState(false);
   const [shareTarget, setShareTarget] = React.useState<NotebookDetail | null>(null);
+  const [uploadTemplateOpen, setUploadTemplateOpen] = React.useState(false);
   const [activeId, setActiveId] = React.useState<number | null>(null);
   /** 最近获得焦点/点击 AI 图标的代码单元，作为 AI 代码写入目标。 */
   const [focusedCellId, setFocusedCellId] = React.useState<string | null>(null);
@@ -128,6 +131,11 @@ export default function NotebookWorkspace() {
   } | null>(null);
   /** 底部 AI 输入框中当前被引用的单元 id，用于高亮对应单元的 AI 图标。 */
   const [referencedCellIds, setReferencedCellIds] = React.useState<string[]>([]);
+  const [saveReferenceTarget, setSaveReferenceTarget] = React.useState<{
+    cell: NotebookCell;
+    index: number;
+  } | null>(null);
+  const [autoRecall, setAutoRecall] = React.useState(true);
   const referencedCellIdSet = React.useMemo(
     () => new Set(referencedCellIds),
     [referencedCellIds]
@@ -309,11 +317,24 @@ export default function NotebookWorkspace() {
   }
 
   /** 从服务端重新加载后重置版本基线，避免旧保存回写污染新状态。 */
+  const pendingCellRef = React.useRef<string>("");
+
   function applyServerNotebook(data: NotebookDetail) {
     editSeqRef.current += 1;
     savedSeqRef.current = editSeqRef.current;
     setNotebook(data);
     setSaveStatus("saved");
+    const targetCellId = pendingCellRef.current;
+    pendingCellRef.current = "";
+    if (targetCellId) {
+      window.setTimeout(() => {
+        const el = document.querySelector(`[data-cell-id="${CSS.escape(targetCellId)}"]`);
+        if (!el) return;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.add("ring-2", "ring-emerald-400", "ring-offset-2");
+        window.setTimeout(() => el.classList.remove("ring-2", "ring-emerald-400", "ring-offset-2"), 2200);
+      }, 150);
+    }
   }
 
   /** 打开设置弹窗时从服务端最新数据初始化草稿。 */
@@ -375,6 +396,21 @@ export default function NotebookWorkspace() {
   }, [openTabs]);
 
   React.useEffect(() => {
+    // 支持从参考内容页以 ?notebook=<id>&cell=<cellId> 跳转并定位到原单元。
+    const params = new URLSearchParams(window.location.search);
+    const targetId = Number(params.get("notebook"));
+    const targetCellId = params.get("cell") || "";
+    if (params.has("notebook")) {
+      params.delete("notebook");
+      params.delete("cell");
+      const qs = params.toString();
+      window.history.replaceState(
+        null,
+        "",
+        window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash
+      );
+    }
+    pendingCellRef.current = targetCellId;
     refreshTree()
       .then((data) => {
         // 清理已被删除 / 移入垃圾箱的笔记标签（含共享笔记）。
@@ -382,6 +418,14 @@ export default function NotebookWorkspace() {
         data.notebooks.forEach((item) => validIds.add(item.id));
         setOpenTabs((tabs) => tabs.filter((tab) => validIds.has(tab.id)));
         setActiveId((current) => {
+          if (Number.isInteger(targetId) && targetId > 0 && validIds.has(targetId)) {
+            setOpenTabs((tabs) =>
+              tabs.some((tab) => tab.id === targetId)
+                ? tabs
+                : [...tabs, { id: targetId, pinned: false }]
+            );
+            return targetId;
+          }
           if (current !== null && validIds.has(current)) return current;
           if (data.notebooks.length > 0) {
             const first = data.notebooks[0].id;
@@ -1163,6 +1207,11 @@ export default function NotebookWorkspace() {
     setAiFocusToken(token);
   }
 
+  function openSaveReference(cell: NotebookCell) {
+    const index = notebook?.cells.findIndex((item) => item.id === cell.id) ?? -1;
+    setSaveReferenceTarget({ cell, index: index >= 0 ? index + 1 : 1 });
+  }
+
   function handleBottomTabChange(tab: BottomDockTab) {
     if (tab === "terminal" && terminalSessions.length === 0) {
       openNewTerminal();
@@ -1371,6 +1420,11 @@ export default function NotebookWorkspace() {
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden bg-white">
       {confirmDialog}
+      <UploadTemplateDialog
+        open={uploadTemplateOpen}
+        onOpenChange={setUploadTemplateOpen}
+        defaultNotebookId={notebook?.id}
+      />
       <NotebookShareDialog
         open={shareOpen}
         onOpenChange={setShareOpen}
@@ -1415,33 +1469,23 @@ export default function NotebookWorkspace() {
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-slate-100 px-4 text-xs text-slate-500">
-          <button
-            type="button"
-            onClick={() => setActiveId(null)}
-            className="flex items-center gap-1 rounded px-1 py-0.5 hover:bg-emerald-50 hover:text-emerald-700"
-          >
-            <ChartNoAxesCombined className="h-3.5 w-3.5 text-emerald-600" />
-            数据分析
-          </button>
-          {notebook &&
-            dirPath(notebook.dirId).map((dir) => (
-              <React.Fragment key={dir.id}>
-                <ChevronRight className="h-3 w-3 shrink-0 text-slate-300" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveDirId(dir.id);
-                    setExpandedDirs((previous) => new Set(previous).add(dir.id));
-                  }}
-                  className="rounded px-1 py-0.5 hover:bg-emerald-50 hover:text-emerald-700"
-                >
-                  {dir.name}
-                </button>
-              </React.Fragment>
-            ))}
           {notebook && (
             <>
-              <ChevronRight className="h-3 w-3 shrink-0 text-slate-300" />
+              {dirPath(notebook.dirId).slice(0, 1).map((dir) => (
+                <React.Fragment key={dir.id}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveDirId(dir.id);
+                      setExpandedDirs((previous) => new Set(previous).add(dir.id));
+                    }}
+                    className="rounded px-1 py-0.5 hover:bg-emerald-50 hover:text-emerald-700"
+                  >
+                    {dir.name}
+                  </button>
+                  <ChevronRight className="h-3 w-3 shrink-0 text-slate-300" />
+                </React.Fragment>
+              ))}
               <span className="px-1 font-medium text-slate-700">{notebook.name}</span>
             </>
           )}
@@ -1589,16 +1633,6 @@ export default function NotebookWorkspace() {
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7 text-slate-500"
-                  title="新建终端"
-                  aria-label="新建终端"
-                  onClick={openNewTerminal}
-                >
-                  <SquareTerminal className="h-4 w-4" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-slate-500"
                   title="历史版本"
                   onClick={openVersions}
                 >
@@ -1642,6 +1676,18 @@ export default function NotebookWorkspace() {
                         }}
                       >
                         <Users className="h-4 w-4" />
+                      </Button>
+                    )}
+                    {can("action:notebookTemplates:create") && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 text-slate-500"
+                        title="上传当前笔记为共享模板"
+                        aria-label="上传当前笔记为共享模板"
+                        onClick={() => setUploadTemplateOpen(true)}
+                      >
+                        <Upload className="h-4 w-4" />
                       </Button>
                     )}
                     <Button
@@ -1713,6 +1759,7 @@ export default function NotebookWorkspace() {
                         onRun={() => runCell(cell.id)}
                         onStop={() => void stopCell(cell.id)}
                         onAi={openAiAssistant}
+                        onSaveReference={openSaveReference}
                         aiReferenced={referencedCellIdSet.has(cell.id)}
                         onFocus={() => setFocusedCellId(cell.id)}
                         onAddComment={(content) => addComment(cell.id, content)}
@@ -1738,6 +1785,8 @@ export default function NotebookWorkspace() {
                       referenceRequest={aiReferenceRequest}
                       onReferencedCellsChange={setReferencedCellIds}
                       onAiStreamEvent={handleAiStreamEvent}
+                      autoRecall={autoRecall}
+                      onAutoRecallChange={setAutoRecall}
                       bare
                     />
                   }
@@ -1984,6 +2033,13 @@ export default function NotebookWorkspace() {
           </div>
         </DialogContent>
       </Dialog>
+      <ReferenceSaveDialog
+        open={saveReferenceTarget !== null}
+        onOpenChange={(open) => !open && setSaveReferenceTarget(null)}
+        cell={saveReferenceTarget?.cell ?? null}
+        cellIndex={saveReferenceTarget?.index ?? 1}
+        notebookId={notebook?.id ?? 0}
+      />
     </div>
   );
 }

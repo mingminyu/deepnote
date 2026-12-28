@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -116,9 +115,6 @@ export function ZensicalSyntaxDialog({
       <DialogContent className="max-h-[85vh] max-w-4xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Zensical Markdown 语法速查</DialogTitle>
-          <DialogDescription>
-            兼容 Zensical / Material for MkDocs（Python-Markdown + PyMdown Extensions）常用语法，全部离线渲染。点击「插入」可将示例写入当前 Markdown 单元；若笔记中还没有 Markdown 单元，将自动新建一个并渲染预览。
-          </DialogDescription>
         </DialogHeader>
         <div className="space-y-3 py-1">
           {EXAMPLES.map((example) => (

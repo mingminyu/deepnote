@@ -13,6 +13,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Layers,
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
@@ -68,6 +69,7 @@ import {
   PERMISSION_RANK,
 } from "@/lib/notebooks";
 import { useConfirm } from "@/components/confirm-dialog";
+import { useSession } from "@/lib/auth";
 
 /** 垃圾箱保留天数（与后端 TRASH_RETENTION_DAYS 一致）。 */
 const TRASH_RETENTION_DAYS = 10;
@@ -378,6 +380,7 @@ function InlineNameInput({
 }
 
 export function NotebookSidebar(props: SidebarProps) {
+  const { can } = useSession();
   const {
     dirs,
     notebooks,
@@ -1004,6 +1007,20 @@ export function NotebookSidebar(props: SidebarProps) {
     >
       <div className="flex h-10 items-center justify-end border-b border-slate-100 px-3">
         <div className="flex items-center gap-0.5">
+          {can("menu:workspace.templates") && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7"
+              title="模板市场"
+              aria-label="模板市场"
+              onClick={() => {
+                window.location.href = "/workspace/templates/";
+              }}
+            >
+              <Layers className="h-4 w-4" />
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon"

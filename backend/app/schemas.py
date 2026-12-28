@@ -128,9 +128,9 @@ class NotebookSharesUpdate(BaseModel):
 
 
 class PermissionRequestCreate(BaseModel):
-    """A shared user asks the owner for a higher notebook permission level."""
+    """A user asks the owner for read / edit / copy access to a notebook."""
 
-    permission: Literal["edit", "copy"]
+    permission: Literal["read", "edit", "copy"]
     message: str = Field(default="", max_length=500)
 
 

@@ -372,14 +372,14 @@ CREATE TABLE IF NOT EXISTS analysis_notebook_shares (
     UNIQUE (notebook_id, user_id)
 );
 
--- Permission requests: a shared user asks the owner to raise their level.
+-- Permission requests: a user asks the owner for read / edit / copy access.
 -- At most one pending request per (notebook, user, requested level); resolved
 -- rows are kept as history and do not block a fresh request later.
 CREATE TABLE IF NOT EXISTS analysis_notebook_permission_requests (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     notebook_id  INTEGER NOT NULL,
     user_id      INTEGER NOT NULL,
-    permission   TEXT NOT NULL CHECK (permission IN ('edit', 'copy')),
+    permission   TEXT NOT NULL CHECK (permission IN ('read', 'edit', 'copy')),
     message      TEXT NOT NULL DEFAULT '',
     status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
     created_at   TEXT NOT NULL,
@@ -418,6 +418,45 @@ CREATE TABLE IF NOT EXISTS datasets (
 );
 CREATE INDEX IF NOT EXISTS idx_datasets_owner ON datasets(owner_id);
 
+-- Reusable model reference snippets saved from notebook cells. Content is a
+-- snapshot (source + formatted output) so later cell edits or notebook
+-- deletion never mutate what was shown to the model. summary / metadata_json
+-- support keyword + model-index recall; embedding is a local ONNX vector.
+CREATE TABLE IF NOT EXISTS model_references (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id           INTEGER NOT NULL,
+    title              TEXT NOT NULL,
+    category           TEXT NOT NULL DEFAULT '',
+    language           TEXT NOT NULL DEFAULT 'python',
+    content_mode       TEXT NOT NULL DEFAULT 'source_output'
+                       CHECK (content_mode IN ('source', 'output', 'source_output')),
+    source_text        TEXT NOT NULL DEFAULT '',
+    output_text        TEXT NOT NULL DEFAULT '',
+    summary            TEXT NOT NULL DEFAULT '',
+    metadata_json      TEXT NOT NULL DEFAULT '{}',
+    source_notebook_id INTEGER,
+    source_cell_id     TEXT NOT NULL DEFAULT '',
+    is_default         INTEGER NOT NULL DEFAULT 0,
+    embedding_model    TEXT NOT NULL DEFAULT '',
+    embedding          BLOB,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    deleted_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_model_references_owner ON model_references(owner_id, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_model_references_default ON model_references(owner_id, is_default, deleted_at);
+
+-- trigram tokenizer handles Chinese substrings without an external segmenter.
+CREATE VIRTUAL TABLE IF NOT EXISTS model_references_fts USING fts5(
+    reference_id UNINDEXED,
+    title,
+    summary,
+    source_text,
+    output_text,
+    metadata_text,
+    tokenize='trigram'
+);
+
 CREATE INDEX IF NOT EXISTS idx_analysis_dirs_owner ON analysis_dirs(owner_id);
 CREATE INDEX IF NOT EXISTS idx_analysis_notebooks_owner ON analysis_notebooks(owner_id);
 CREATE INDEX IF NOT EXISTS idx_analysis_versions_notebook ON analysis_versions(notebook_id);
@@ -428,6 +467,31 @@ CREATE INDEX IF NOT EXISTS idx_analysis_requests_user ON analysis_notebook_permi
 CREATE UNIQUE INDEX IF NOT EXISTS uq_analysis_requests_pending
     ON analysis_notebook_permission_requests(notebook_id, user_id, permission)
     WHERE status = 'pending';
+
+-- Shared notebook template marketplace: snapshots of analysis notebooks that
+-- any workspace member can use to create their own notebook.
+CREATE TABLE IF NOT EXISTS notebook_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category    TEXT NOT NULL DEFAULT '通用',
+    tags        TEXT NOT NULL DEFAULT '[]',
+    owner_id    INTEGER NOT NULL,
+    source_notebook_id INTEGER,
+    source_notebook_name TEXT NOT NULL DEFAULT '',
+    cells       TEXT NOT NULL DEFAULT '[]',
+    cell_count  INTEGER NOT NULL DEFAULT 0,
+    kernel      TEXT NOT NULL DEFAULT '',
+    width_mode  TEXT NOT NULL DEFAULT 'default',
+    default_data_source_id INTEGER NOT NULL DEFAULT 0,
+    font_size   INTEGER NOT NULL DEFAULT 13,
+    usage_count INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    deleted_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_notebook_templates_owner ON notebook_templates(owner_id, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_notebook_templates_category ON notebook_templates(category, deleted_at);
 """
 
 # Sibling-name uniqueness applies to *live* rows only so items sitting in the
@@ -560,6 +624,36 @@ def init_db() -> None:
 
         # Safe now: both fresh and migrated analysis tables carry deleted_at.
         conn.executescript(ANALYSIS_TRASH_INDEXES)
+
+        # Permission requests originally allowed only edit / copy; users with no
+        # access at all also need to request read on a reference's source
+        # notebook. SQLite cannot ALTER CHECK, so rebuild the table in place.
+        req_def = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'analysis_notebook_permission_requests'"
+        ).fetchone()
+        if req_def is not None and "'read'" not in (req_def["sql"] or ""):
+            conn.execute(
+                "ALTER TABLE analysis_notebook_permission_requests "
+                "RENAME TO analysis_notebook_permission_requests_legacy"
+            )
+            conn.execute(_table_sql("analysis_notebook_permission_requests"))
+            conn.execute(
+                "INSERT INTO analysis_notebook_permission_requests "
+                "(id, notebook_id, user_id, permission, message, status, created_at, resolved_at, resolved_by) "
+                "SELECT id, notebook_id, user_id, permission, message, status, created_at, resolved_at, resolved_by "
+                "FROM analysis_notebook_permission_requests_legacy"
+            )
+            conn.execute("DROP TABLE analysis_notebook_permission_requests_legacy")
+            conn.executescript(
+                "CREATE INDEX IF NOT EXISTS idx_analysis_requests_notebook "
+                "ON analysis_notebook_permission_requests(notebook_id, status);"
+                "CREATE INDEX IF NOT EXISTS idx_analysis_requests_user "
+                "ON analysis_notebook_permission_requests(user_id);"
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_analysis_requests_pending "
+                "ON analysis_notebook_permission_requests(notebook_id, user_id, permission) "
+                "WHERE status = 'pending';"
+            )
 
         # Additive migrations for analysis tables created before archiving and
         # per-notebook display settings existed (simple ADD COLUMN — no rebuild
@@ -745,6 +839,32 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_feature_group_favorites_group "
             "ON feature_group_favorites(group_id, user_id)"
         )
+
+        # 旧版参考内容摘要把 source_text 前三行拼进了 summary，列表卡片会露出源码。
+        # 仅精确剥离这段源码，保留标题与输出概览，并同步 FTS5 摘要列；
+        # source_text 保持不变，召回与对话上下文不受影响。
+        for row in conn.execute(
+            "SELECT id, summary, source_text FROM model_references "
+            "WHERE summary LIKE '%;%' OR summary LIKE '%；%'"
+        ).fetchall():
+            summary = row["summary"] or ""
+            first_code = " ".join((row["source_text"] or "").strip().splitlines()[:3])[:180]
+            if not first_code.strip():
+                continue
+            cleaned = summary
+            for marker in ("；" + first_code, "；" + first_code.strip()):
+                if marker in cleaned:
+                    cleaned = cleaned.replace(marker, "", 1)
+                    break
+            if cleaned != summary:
+                conn.execute(
+                    "UPDATE model_references SET summary = ? WHERE id = ?",
+                    (cleaned, row["id"]),
+                )
+                conn.execute(
+                    "UPDATE model_references_fts SET summary = ? WHERE reference_id = ?",
+                    (cleaned, row["id"]),
+                )
 
         for code, name, description in (
             ("admin", "管理员", "拥有全部菜单与操作权限"),

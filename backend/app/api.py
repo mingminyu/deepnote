@@ -1059,9 +1059,13 @@ from .dictionary_api import router as dictionary_router  # noqa: E402
 from .feature_api import router as feature_router  # noqa: E402
 from .dataset_api import router as dataset_router  # noqa: E402
 from .ai_api import router as ai_router  # noqa: E402
+from .reference_api import router as reference_router  # noqa: E402
+from .template_api import router as template_router  # noqa: E402
 
 router.include_router(analysis_router)
 router.include_router(dictionary_router)
 router.include_router(feature_router)
 router.include_router(dataset_router)
 router.include_router(ai_router)
+router.include_router(reference_router)
+router.include_router(template_router)

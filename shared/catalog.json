@@ -6,6 +6,7 @@
       "icon": "LayoutDashboard",
       "children": [
         { "key": "workspace.analysis", "title": "数据分析", "path": "/workspace/analysis/" },
+        { "key": "workspace.templates", "title": "模板市场", "path": "/workspace/templates/" },
         { "key": "workspace.dictionary", "title": "数据字典", "path": "/workspace/dictionary/" }
       ]
     },
@@ -25,6 +26,7 @@
       "icon": "Box",
       "children": [
         { "key": "aiModels.models", "title": "模型管理", "path": "/ai-models/models/" },
+        { "key": "aiModels.references", "title": "参考内容", "path": "/ai-models/references/" },
         { "key": "aiModels.skills", "title": "技能管理", "path": "/ai-models/skills/" }
       ]
     },
@@ -85,6 +87,25 @@
       ]
     },
     {
+      "key": "notebookTemplates",
+      "title": "笔记模板",
+      "actions": [
+        { "key": "view", "title": "查看与使用模板" },
+        { "key": "create", "title": "上传笔记为模板" },
+        { "key": "delete", "title": "删除模板" }
+      ]
+    },
+    {
+      "key": "aiReferences",
+      "title": "参考内容",
+      "actions": [
+        { "key": "view", "title": "查看参考内容" },
+        { "key": "create", "title": "存入参考内容" },
+        { "key": "edit", "title": "编辑参考内容" },
+        { "key": "delete", "title": "删除参考内容" }
+      ]
+    },
+    {
       "key": "roles",
       "title": "角色权限",
       "actions": [
@@ -110,6 +131,10 @@
       "action:dataSources:view-password",
       "action:dataSources:share",
       "menu:workspace.analysis",
+      "menu:workspace.templates",
+      "action:notebookTemplates:view",
+      "action:notebookTemplates:create",
+      "action:notebookTemplates:delete",
       "menu:workspace.dictionary",
       "action:features:view",
       "action:features:create",
@@ -122,7 +147,12 @@
       "action:dataDictionary:delete",
       "menu:aiModels",
       "menu:aiModels.models",
-      "menu:aiModels.skills"
+      "menu:aiModels.references",
+      "menu:aiModels.skills",
+      "action:aiReferences:view",
+      "action:aiReferences:create",
+      "action:aiReferences:edit",
+      "action:aiReferences:delete"
     ]
   }
 }

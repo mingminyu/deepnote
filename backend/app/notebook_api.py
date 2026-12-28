@@ -721,13 +721,31 @@ def create_permission_request(
     body: PermissionRequestCreate,
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ):
-    """Ask the owner for edit / copy access to a notebook shared with you."""
+    """Ask the owner for read / edit / copy access to a notebook."""
     with connect() as conn:
-        notebook, permission = _accessible_notebook(conn, notebook_id, user["id"], "read")
+        notebook = conn.execute(
+            "SELECT id, owner_id, name FROM analysis_notebooks "
+            "WHERE id = ? AND deleted_at IS NULL",
+            (notebook_id,),
+        ).fetchone()
+        if notebook is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
         if notebook["owner_id"] == user["id"]:
             raise HTTPException(status_code=400, detail="你是笔记所有者，无需申请权限")
-        if PERMISSION_RANK[permission] >= PERMISSION_RANK[body.permission]:
-            raise HTTPException(status_code=400, detail="你已具备该权限，无需重复申请")
+        share = conn.execute(
+            "SELECT permission FROM analysis_notebook_shares "
+            "WHERE notebook_id = ? AND user_id = ?",
+            (notebook_id, user["id"]),
+        ).fetchone()
+        permission = share["permission"] if share is not None else ""
+        if body.permission == "read":
+            if share is not None:
+                raise HTTPException(status_code=400, detail="你已具备该权限，无需重复申请")
+        else:
+            if PERMISSION_RANK.get(permission, 0) < PERMISSION_RANK["read"]:
+                raise HTTPException(status_code=403, detail="请先申请阅读权限，再申请更高权限")
+            if PERMISSION_RANK[permission] >= PERMISSION_RANK[body.permission]:
+                raise HTTPException(status_code=400, detail="你已具备该权限，无需重复申请")
         now = now_iso()
         pending = conn.execute(
             "SELECT id FROM analysis_notebook_permission_requests "

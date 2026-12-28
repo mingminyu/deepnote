@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import {
   ArrowDown,
   ArrowUp,
+  BookmarkPlus,
   CircleCheck,
   CircleX,
   Copy,
@@ -54,6 +55,8 @@ import {
 import type { DataSourceOption } from "@/lib/data-sources";
 import { SqlResultTable } from "@/components/sql-result-table";
 import { AnsiStreamOutput } from "@/components/ansi-stream-output";
+import { CollapsibleOutput } from "@/components/notebook-output";
+import { parseAnsiStream } from "@/lib/ansi-stream";
 import { ZensicalMarkdown } from "@/components/zensical-markdown";
 import { NotebookMediaCell } from "@/components/notebook-media-cell";
 
@@ -97,6 +100,8 @@ interface CellProps {
   onRun: () => void;
   onStop: () => void;
   onAi: (cell: NotebookCell) => void;
+  /** 将本单元内容存入模型参考内容库。 */
+  onSaveReference: (cell: NotebookCell) => void;
   /** 该单元是否已被底部 AI 输入框引用（图标变紫并带光晕）。 */
   aiReferenced?: boolean;
   /** 单元代码区获得焦点时通知工作区，用于确定 AI 代码写入目标。 */
@@ -172,6 +177,21 @@ function formatDuration(ms?: number): string {
   return `${Math.round(ms)} ms`;
 }
 
+/** 统计单元输出行数（ANSI 流按终端语义解析，异常栈按换行统计）。 */
+function countOutputLines(outputs: NotebookCell["outputs"]): number {
+  let total = 0;
+  for (const output of outputs) {
+    if (output.output_type === "error") {
+      total +=
+        `${output.ename}: ${output.evalue}\n${output.traceback ?? ""}`.split("\n")
+          .length;
+    } else if (output.text) {
+      total += parseAnsiStream(output.text).length;
+    }
+  }
+  return total;
+}
+
 function SqlResultView({ result, fontSize }: { result: SqlResult; fontSize: number }) {
   return (
     <div className="border-t border-slate-100 bg-white px-3 py-2">
@@ -197,10 +217,17 @@ function SqlResultView({ result, fontSize }: { result: SqlResult; fontSize: numb
         )}
       </div>
       {result.error ? (
-        <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-2 text-rose-700" style={{ fontSize }}>
+        <CollapsibleOutput
+          collapsedHeight={160}
+          lineCount={`[${result.error.stage}] ${result.error.message}`.split("\n").length}
+          className="overflow-hidden rounded border border-rose-200 bg-rose-50"
+          contentClassName="px-2.5 py-2 text-rose-700"
+          fadeClassName="from-rose-50"
+          style={{ fontSize }}
+        >
           <span className="font-medium">[{result.error.stage}]</span> {result.error.message}
           {result.retries > 0 && ` · 已重试 ${result.retries} 次`}
-        </div>
+        </CollapsibleOutput>
       ) : result.columns.length === 0 ? (
         <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-2 text-slate-500" style={{ fontSize }}>
           语句执行成功，无返回数据集
@@ -553,6 +580,7 @@ export function NotebookCell({
   onRun,
   onStop,
   onAi,
+  onSaveReference,
   aiReferenced = false,
   onFocus,
   onAddComment,
@@ -702,6 +730,7 @@ export function NotebookCell({
       )}
 
       <div
+        data-cell-id={cell.id}
         className={`group relative rounded-lg transition-shadow ${
           dragOver ? "ring-2 ring-emerald-300" : ""
         }`}
@@ -807,6 +836,15 @@ export function NotebookCell({
               className="h-3.5 w-3.5"
               fill={aiReferenced ? "#7c3aed" : undefined}
             />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 text-slate-500 hover:bg-emerald-50 hover:text-emerald-600"
+            title="存入参考内容（供 AI 后续参考）"
+            onClick={() => onSaveReference(cell)}
+          >
+            <BookmarkPlus className="h-3.5 w-3.5" />
           </Button>
           {!locked && (
             <>
@@ -1080,11 +1118,12 @@ export function NotebookCell({
                 </div>
               )}
             </div>
+            {/* 行高亮按钮与左侧「单元标签」紧凑排列：头部 gap-2 叠加 -ml-1.5 后实际间距 2px */}
             {(cell.language === "python" || cell.language === "sql") && (
               <Button
                 variant="ghost"
                 size="icon"
-                className={`h-7 w-7 shrink-0 ${
+                className={`h-7 w-7 shrink-0 -ml-1.5 ${
                   highlightMode
                     ? "bg-amber-50 text-amber-700 hover:bg-amber-100"
                     : "text-slate-500 hover:bg-slate-100"
@@ -1231,8 +1270,11 @@ export function NotebookCell({
           )}
 
           {cell.language === "python" && cell.outputs.length > 0 && (
-            <div
-              className="max-h-80 overflow-auto bg-slate-50/70 px-3 py-2 font-mono"
+            <CollapsibleOutput
+              key={cell.startedAt ?? ""}
+              className="bg-slate-50/70"
+              contentClassName="px-3 py-2 font-mono"
+              lineCount={countOutputLines(cell.outputs)}
               style={{
                 fontSize,
                 fontFamily: "'SF Mono', Menlo, Monaco, Consolas, 'Courier New', monospace",
@@ -1265,7 +1307,7 @@ export function NotebookCell({
                   />
                 )
               )}
-            </div>
+            </CollapsibleOutput>
           )}
           {cell.language === "sql" && cell.sqlResult && (
             <SqlResultView result={cell.sqlResult} fontSize={fontSize} />

@@ -3,6 +3,7 @@
 import * as React from "react";
 import {
   ArrowUp,
+  Bookmark,
   Bot,
   CalendarDays,
   Check,
@@ -43,6 +44,7 @@ import {
   type AiStreamEvent,
 } from "@/lib/ai";
 import { errMsg, type CellLanguage, type CellReference } from "@/lib/notebooks";
+import { listReferences, type ReferenceItem } from "@/lib/references";
 
 /** 当前选中模型在 localStorage 中的键（跨笔记/刷新保留）。 */
 const SELECTED_MODEL_KEY = "deepnote.analysis.selectedModel";
@@ -149,6 +151,9 @@ interface NotebookAiInputProps {
   onAiStreamEvent?: (event: AiStreamEvent) => void;
   /** 由底部统一面板承载外框时，省略自身的圆角/边框/阴影。 */
   bare?: boolean;
+  /** 是否开启历史参考内容自动召回。 */
+  autoRecall?: boolean;
+  onAutoRecallChange?: (value: boolean) => void;
 }
 
 /**
@@ -164,6 +169,8 @@ export function NotebookAiInput({
   onReferencedCellsChange,
   onAiStreamEvent,
   bare = false,
+  autoRecall = true,
+  onAutoRecallChange,
 }: NotebookAiInputProps) {
   /** 输入卡片容器：作为命令浮层的定位锚点，并用于判定浮层内交互。 */
   const containerRef = React.useRef<HTMLDivElement>(null);
@@ -198,6 +205,39 @@ export function NotebookAiInput({
   const [scope, setScope] = React.useState<string>(AI_SCOPES[0].id);
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
+
+  // 历史参考内容：手动勾选 + 默认参考 + 自动召回。
+  const [refPickerOpen, setRefPickerOpen] = React.useState(false);
+  const [refItems, setRefItems] = React.useState<ReferenceItem[]>([]);
+  const [refLoading, setRefLoading] = React.useState(false);
+  const [refQuery, setRefQuery] = React.useState("");
+  const selectedRefIdsRef = React.useRef<number[]>([]);
+  const [selectedRefIds, setSelectedRefIds] = React.useState<number[]>([]);
+
+  function toggleReferenceId(id: number) {
+    const next = selectedRefIds.includes(id)
+      ? selectedRefIds.filter((item) => item !== id)
+      : [...selectedRefIds, id].slice(0, 20);
+    selectedRefIdsRef.current = next;
+    setSelectedRefIds(next);
+  }
+
+  const loadReferences = React.useCallback(async (search = "") => {
+    setRefLoading(true);
+    try {
+      const result = await listReferences({ q: search });
+      setRefItems(result.items);
+    } catch (error) {
+      toast.error(`加载参考内容失败：${errMsg(error)}`);
+    } finally {
+      setRefLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (!refPickerOpen) return;
+    void loadReferences(refQuery);
+  }, [refPickerOpen, refQuery, loadReferences]);
 
   // 首次挂载读取配置；监听 storage 事件实现同标签页内的实时联动。
   React.useEffect(() => {
@@ -630,10 +670,22 @@ export function NotebookAiInput({
     onAiStreamEvent?.({ type: "start" });
     try {
       const result = await streamChatWithAI(
-        { messages: history, currentCode, language, model: selectedModel },
+        {
+          messages: history,
+          currentCode,
+          language,
+          model: selectedModel,
+          referenceIds: selectedRefIdsRef.current,
+          autoRecall,
+        },
         (delta) => onAiStreamEvent?.({ type: "delta", text: delta }),
         controller.signal
       );
+      selectedRefIdsRef.current = [];
+      setSelectedRefIds([]);
+      if (result.usedReferences?.length) {
+        toast.info(`本轮已参考 ${result.usedReferences.length} 条历史参考内容`);
+      }
       // 仅保留对话上下文（供 /compact 与 /export），回复正文直接落入笔记本单元。
       setBubbles((current) => [
         ...current,
@@ -1083,6 +1135,96 @@ export function NotebookAiInput({
                     ))}
                   </DropdownMenuContent>
                 </DropdownMenu>
+                <PopoverPrimitive.Root open={refPickerOpen} onOpenChange={setRefPickerOpen}>
+                  <PopoverPrimitive.Trigger asChild>
+                    <button
+                      type="button"
+                      title="选择历史参考内容（也可自动召回）"
+                      className={`flex h-7 items-center gap-1 rounded-md px-1.5 text-xs transition-colors ${
+                        selectedRefIds.length
+                          ? "bg-emerald-50 text-emerald-700"
+                          : "text-slate-600 hover:bg-slate-100"
+                      }`}
+                    >
+                      <Bookmark className="h-3.5 w-3.5 text-emerald-600" />
+                      <span>参考{selectedRefIds.length ? ` ${selectedRefIds.length}` : ""}</span>
+                      <ChevronDown className="h-3 w-3 text-slate-400" />
+                    </button>
+                  </PopoverPrimitive.Trigger>
+                  <PopoverPrimitive.Portal>
+                    <PopoverPrimitive.Content
+                      align="start"
+                      side="top"
+                      sideOffset={8}
+                      className="z-50 w-80 rounded-lg border border-slate-200 bg-white p-2 shadow-lg outline-none"
+                    >
+                      <div className="mb-2 flex items-center justify-between px-1">
+                        <span className="text-xs font-medium text-slate-700">历史参考内容</span>
+                        <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-500">
+                          <input
+                            type="checkbox"
+                            checked={autoRecall}
+                            onChange={(event) => onAutoRecallChange?.(event.target.checked)}
+                          />
+                          自动召回
+                        </label>
+                      </div>
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                        <Input
+                          value={refQuery}
+                          onChange={(event) => setRefQuery(event.target.value)}
+                          placeholder="搜索参考内容..."
+                          className="h-8 border-slate-100 bg-slate-50 pl-8 text-xs focus-visible:ring-0"
+                        />
+                      </div>
+                      <div className="mt-1 max-h-52 overflow-y-auto">
+                        {refLoading ? (
+                          <div className="py-6 text-center text-xs text-slate-400">
+                            <Loader2 className="mx-auto mb-1 h-3.5 w-3.5 animate-spin" /> 加载中…
+                          </div>
+                        ) : refItems.length === 0 ? (
+                          <div className="py-6 text-center text-xs text-slate-400">
+                            暂无参考内容，可在 notebook 单元工具条点击「存入参考」
+                          </div>
+                        ) : (
+                          refItems.map((item) => {
+                            const checked = selectedRefIds.includes(item.id);
+                            return (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => toggleReferenceId(item.id)}
+                                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-slate-50"
+                              >
+                                <span
+                                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                    checked
+                                      ? "border-emerald-500 bg-emerald-500 text-white"
+                                      : "border-slate-300"
+                                  }`}
+                                >
+                                  {checked && <Check className="h-3 w-3" />}
+                                </span>
+                                <span className="min-w-0 flex-1 truncate text-slate-700">
+                                  {item.title}
+                                </span>
+                                {item.isDefault && (
+                                  <span className="shrink-0 rounded bg-emerald-50 px-1 py-0.5 text-[10px] text-emerald-600">
+                                    默认
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                      <div className="mt-1 border-t border-slate-100 px-1 pt-1.5 text-[11px] text-slate-400">
+                        已勾选 {selectedRefIds.length} 条；默认参考与自动召回自动加入
+                      </div>
+                    </PopoverPrimitive.Content>
+                  </PopoverPrimitive.Portal>
+                </PopoverPrimitive.Root>
               </div>
 
               <div className="flex items-center gap-2">

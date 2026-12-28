@@ -264,7 +264,6 @@ export default function NotebookCodeEditor({
   const highlightModeRef = React.useRef(highlightMode);
   const onLineNumberClickRef = React.useRef(onLineNumberClick);
   const [, setEditorReady] = React.useState(false);
-  const [contextMenuOpen, setContextMenuOpen] = React.useState(false);
   highlightModeRef.current = highlightMode;
   onLineNumberClickRef.current = onLineNumberClick;
 
@@ -277,11 +276,8 @@ export default function NotebookCodeEditor({
     (line) => line >= 1 && line <= lineCount
   );
   const highlightVisible = highlightMode || visibleHighlightLines.length > 0;
-  // Monaco 右键菜单挂载在 .monaco-editor 内部，默认 z-[1] 会被 DOM 中更靠后的
-  // 相邻单元编辑器（同为 z-[1]）与悬浮工具条（z-30/z-40）盖住；聚焦时整体抬高层级，
-  // 保证右键菜单始终位于所有单元之上。
   const wrapperClass = [
-    contextMenuOpen ? "relative z-[60]" : "relative z-[1] focus-within:z-[60]",
+    "relative z-[1] focus-within:z-[60]",
     highlightVisible ? "nb-highlight-mode" : "",
     highlightMode ? "nb-highlight-interactive" : "",
   ]
@@ -289,16 +285,7 @@ export default function NotebookCodeEditor({
     .join(" ");
 
   return (
-    <div
-      className="relative"
-      onKeyDown={onKeyDown}
-      onContextMenuCapture={() => setContextMenuOpen(true)}
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          setContextMenuOpen(false);
-        }
-      }}
-    >
+    <div className="relative" onKeyDown={onKeyDown}>
       {visibleHighlightLines.length > 0 && (
         <div className="nb-highlight-overlay" aria-hidden="true">
           {visibleHighlightLines.map((line) => (
@@ -387,7 +374,8 @@ export default function NotebookCodeEditor({
             alwaysConsumeMouseWheel: false,
           },
           padding: { top: 4, bottom: 4 },
-          contextmenu: editable,
+          // 单元格不提供右键菜单，统一使用悬浮工具条与顶部设置入口
+          contextmenu: false,
           quickSuggestions: editable && language === "python"
             ? { other: true, comments: false, strings: false }
             : editable,

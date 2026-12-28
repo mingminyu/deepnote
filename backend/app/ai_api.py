@@ -22,6 +22,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from .api import require
+from .db import connect
+from .reference_api import load_reference_context, recall_candidates
 
 router = APIRouter()
 
@@ -108,6 +110,10 @@ class AiChatRequest(BaseModel):
     currentCode: str = Field(default="", max_length=_MAX_CODE_CHARS)
     language: str = Field(default="python", max_length=20)
     provider: AiProviderConfig
+    referenceIds: list[int] = Field(default_factory=list, max_length=20)
+    """用户手动勾选的历史参考内容 ID。"""
+    autoRecall: bool = False
+    """开启后自动从历史参考库中召回相关条目并注入上下文。"""
 
 
 class AiChatResponse(BaseModel):
@@ -117,6 +123,8 @@ class AiChatResponse(BaseModel):
     codeLanguage: str = ""
     """代码块的围栏语言标签（如 python/sql），无标签时为空。"""
     model: str = ""
+    usedReferences: list[int] = Field(default_factory=list)
+    """本轮实际注入 system prompt 的参考内容 ID。"""
 
 
 def _system_prompt(language: str, current_code: str) -> str:
@@ -357,7 +365,8 @@ def _iter_openai_stream(
         ctype = response.headers.get("content-type", "")
         if "text/event-stream" not in ctype and "application/x-ndjson" not in ctype:
             # 上游不支持 SSE（或返回普通 JSON）：一次性返回完整内容，保证前端仍可流式消费。
-            data = response.json()
+            # httpx2 的 streaming 响应须先 read() 再解析，直接 .json() 会抛流读取错误。
+            data = json.loads(response.read())
             try:
                 text = data["choices"][0]["message"]["content"] or ""
             except (KeyError, IndexError, TypeError):
@@ -621,17 +630,71 @@ def ai_models(
     return AiModelsResponse(models=_list_models(payload))
 
 
-def _build_messages(payload: AiChatRequest) -> tuple[AiProviderConfig, list[dict[str, Any]]]:
+def _rank_with_model(
+    config: AiProviderConfig, query: str, candidates: list[dict[str, Any]]
+) -> list[int]:
+    """Use the configured LLM to select the most relevant reference IDs."""
+    allowed = {int(item["id"]) for item in candidates}
+    catalog = "\n".join(
+        f"- [{item['id']}] {item['title']}：{(item.get('summary') or '')[:180]}"
+        for item in candidates
+    )
+    prompt = (
+        "你是参考内容筛选器。从下列历史参考中选出与用户当前需求最相关的条目，最多 5 条。"
+        "只输出 JSON 数组（数字 ID），不要输出其他文字；若无相关条目输出 []。\n\n"
+        f"候选：\n{catalog}\n\n用户当前需求：\n{query[:2000]}"
+    )
+    try:
+        reply = "".join(
+            _iter_reply_stream(config, [{"role": "user", "content": prompt}])
+        )[:2000]
+        picked = [int(n) for n in re.findall(r"\b\d+\b", reply)]
+        ranked = [n for n in dict.fromkeys(picked) if n in allowed][:5]
+        if ranked:
+            return ranked
+    except Exception:
+        pass
+    return [int(item["id"]) for item in candidates[:5]]
+
+
+def _build_messages(
+    payload: AiChatRequest, user: dict[str, Any]
+) -> tuple[AiProviderConfig, list[dict[str, Any]], list[int]]:
+    """Assemble chat messages, injecting selected / default / auto-recalled references."""
     config = payload.provider
     messages = [
         {"role": m.role, "content": m.content, "images": m.images}
         for m in payload.messages
     ]
-    messages.insert(
-        0,
-        {"role": "system", "content": _system_prompt(payload.language, payload.currentCode)},
-    )
-    return config, messages
+    ref_ids: list[int] = list(payload.referenceIds)
+    with connect() as conn:
+        defaults = conn.execute(
+            "SELECT id FROM model_references WHERE owner_id = ? AND is_default = 1 "
+            "AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 20",
+            (user["id"],),
+        ).fetchall()
+        ref_ids.extend(int(row["id"]) for row in defaults)
+        if payload.autoRecall:
+            last_user = next(
+                (m.content for m in reversed(payload.messages) if m.role == "user"), ""
+            )
+            query = (last_user or payload.currentCode or "").strip()
+            if query:
+                candidates = recall_candidates(conn, user["id"], query, top_n=12)
+                if candidates:
+                    placeholders = ",".join("?" for _ in candidates)
+                    rows = conn.execute(
+                        f"SELECT id, title, summary FROM model_references "
+                        f"WHERE id IN ({placeholders}) AND owner_id = ? AND deleted_at IS NULL",
+                        (*candidates, user["id"]),
+                    ).fetchall()
+                    by_id = {row["id"]: dict(row) for row in rows}
+                    items = [by_id[i] for i in candidates if i in by_id]
+                    ref_ids.extend(_rank_with_model(config, query, items))
+        prompt = _system_prompt(payload.language, payload.currentCode)
+        extra, used = load_reference_context(conn, user["id"], ref_ids)
+        messages.insert(0, {"role": "system", "content": prompt + extra})
+    return config, messages, used
 
 
 @router.post("/ai/chat", response_model=AiChatResponse)
@@ -639,7 +702,7 @@ def ai_chat(
     payload: AiChatRequest,
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ) -> AiChatResponse:
-    config, messages = _build_messages(payload)
+    config, messages, used_refs = _build_messages(payload, user)
     protocol = (config.protocol or "openai-chat").strip().lower()
     if protocol in ("openai-chat", "openai", "chat"):
         reply = _openai_chat(config, messages)
@@ -651,7 +714,8 @@ def ai_chat(
         raise HTTPException(status_code=400, detail=f"不支持的 API 协议：{config.protocol}")
     code, code_language = _extract_code(reply)
     return AiChatResponse(
-        reply=reply, code=code, codeLanguage=code_language, model=config.modelId
+        reply=reply, code=code, codeLanguage=code_language,
+        model=config.modelId, usedReferences=used_refs,
     )
 
 
@@ -661,7 +725,7 @@ def ai_chat_stream(
     user: dict[str, Any] = Depends(require(ANALYSIS_PERMISSION)),
 ) -> StreamingResponse:
     """流式返回模型回复：实时下发 delta 事件，结束时下发 done（含解析出的代码块）。"""
-    config, messages = _build_messages(payload)
+    config, messages, used_refs = _build_messages(payload, user)
     # 先做配置校验，参数错误直接返回 400，不建立 SSE 连接。
     protocol = (config.protocol or "openai-chat").strip().lower()
     if protocol not in ("openai-chat", "openai", "chat", "anthropic", "gemini", "google-gemini"):
@@ -705,6 +769,7 @@ def ai_chat_stream(
                 "code": code,
                 "codeLanguage": code_language,
                 "model": config.modelId,
+                "usedReferences": used_refs,
             },
         )
 

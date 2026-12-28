@@ -276,8 +276,8 @@ export interface SharedNotebook extends NotebookMeta {
   permission: NotebookPermission;
 }
 
-/** 被共享用户可以申请的更高权限档位。 */
-export type RequestablePermission = "edit" | "copy";
+/** 用户可以向所有者申请的权限档位（含无权限时申请阅读）。 */
+export type RequestablePermission = "read" | "edit" | "copy";
 
 export interface PermissionRequest {
   id: number;

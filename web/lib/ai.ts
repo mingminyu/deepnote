@@ -15,6 +15,8 @@ export interface AiChatResult {
   /** 代码块的围栏语言标签（如 python/sql），无标签时为空。 */
   codeLanguage?: string;
   model: string;
+  /** 本轮实际注入上下文的历史参考内容 ID。 */
+  usedReferences?: number[];
 }
 
 /**
@@ -41,11 +43,15 @@ function aiRequestBody(input: {
   currentCode: string;
   language: "python" | "sql";
   model: ConfiguredModel;
+  referenceIds?: number[];
+  autoRecall?: boolean;
 }) {
   return {
     messages: input.messages,
     currentCode: input.currentCode,
     language: input.language,
+    referenceIds: input.referenceIds ?? [],
+    autoRecall: Boolean(input.autoRecall),
     provider: {
       protocol: input.model.protocol,
       apiBaseUrl: input.model.apiBaseUrl,
@@ -62,6 +68,8 @@ export function chatWithAI(input: {
   currentCode: string;
   language: "python" | "sql";
   model: ConfiguredModel;
+  referenceIds?: number[];
+  autoRecall?: boolean;
 }): Promise<AiChatResult> {
   return api<AiChatResult>("/api/ai/chat", {
     method: "POST",
@@ -79,6 +87,8 @@ export async function streamChatWithAI(
     currentCode: string;
     language: "python" | "sql";
     model: ConfiguredModel;
+    referenceIds?: number[];
+    autoRecall?: boolean;
   },
   onDelta: (text: string) => void,
   signal?: AbortSignal
@@ -137,6 +147,9 @@ export async function streamChatWithAI(
         code: String(payload.code ?? ""),
         codeLanguage: String(payload.codeLanguage ?? ""),
         model: String(payload.model ?? input.model.modelId),
+        usedReferences: Array.isArray(payload.usedReferences)
+          ? (payload.usedReferences as number[])
+          : [],
       };
     }
   };
