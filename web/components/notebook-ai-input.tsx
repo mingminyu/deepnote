@@ -18,6 +18,8 @@ import {
   ShieldCheck,
   Square,
   Target,
+  ThumbsDown,
+  ThumbsUp,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -45,6 +47,14 @@ import {
 } from "@/lib/ai";
 import { errMsg, type CellLanguage, type CellReference } from "@/lib/notebooks";
 import { listReferences, type ReferenceItem } from "@/lib/references";
+import {
+  getAiSession,
+  getReferenceFeedback,
+  saveAiSession,
+  submitAiFeedback,
+  type AiSessionMessage,
+  type AiSessionPayload,
+} from "@/lib/ai-session";
 
 /** 当前选中模型在 localStorage 中的键（跨笔记/刷新保留）。 */
 const SELECTED_MODEL_KEY = "deepnote.analysis.selectedModel";
@@ -105,6 +115,17 @@ interface Bubble {
   cells?: { name: string }[];
   /** 气泡种类：compact 表示压缩摘要。 */
   kind?: "compact";
+  /** 会话持久化用的稳定消息 ID。 */
+  clientId?: string;
+  /** 生成该回复的模型标识与展示名（会话追溯）。 */
+  modelId?: string;
+  modelLabel?: string;
+  /** 本轮实际注入 system prompt 的参考内容 ID。 */
+  usedReferences?: number[];
+  /** 本轮 AI 生成单元的执行结果：success / error。 */
+  executionStatus?: string;
+  /** 本轮参考内容的采纳反馈：采纳 / 无效。 */
+  feedback?: "" | "adopted" | "rejected";
 }
 
 /** 输入行中的附件（粘贴截图、/file 选择的文件或单元 AI 图标引用的单元）。 */
@@ -154,6 +175,10 @@ interface NotebookAiInputProps {
   /** 是否开启历史参考内容自动召回。 */
   autoRecall?: boolean;
   onAutoRecallChange?: (value: boolean) => void;
+  /** 当前笔记 ID，传入后 AI 会话按笔记落库并在重开时恢复。 */
+  notebookId?: number;
+  /** AI 生成单元执行完成信号，用于记录执行成功/失败并提示采纳反馈。 */
+  executionSignal?: { token: number; status: "success" | "error" } | null;
 }
 
 /**
@@ -171,6 +196,8 @@ export function NotebookAiInput({
   bare = false,
   autoRecall = true,
   onAutoRecallChange,
+  notebookId,
+  executionSignal = null,
 }: NotebookAiInputProps) {
   /** 输入卡片容器：作为命令浮层的定位锚点，并用于判定浮层内交互。 */
   const containerRef = React.useRef<HTMLDivElement>(null);
@@ -213,6 +240,14 @@ export function NotebookAiInput({
   const [refQuery, setRefQuery] = React.useState("");
   const selectedRefIdsRef = React.useRef<number[]>([]);
   const [selectedRefIds, setSelectedRefIds] = React.useState<number[]>([]);
+
+  // 会话落库（P-02）与参考采纳反馈（P-01）。
+  const hydratedRef = React.useRef(false);
+  const skipNextSaveRef = React.useRef(false);
+  const saveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const payloadRef = React.useRef<AiSessionPayload | null>(null);
+  const [feedbackTitles, setFeedbackTitles] = React.useState<Record<number, string>>({});
+  const [dismissedFeedback, setDismissedFeedback] = React.useState<string[]>([]);
 
   function toggleReferenceId(id: number) {
     const next = selectedRefIds.includes(id)
@@ -264,6 +299,130 @@ export function NotebookAiInput({
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, []);
+
+  /** 当前会话快照：模型仅存标识，不落库 API Key。 */
+  const buildSessionPayload = React.useCallback((): AiSessionPayload => {
+    const selected = models.find((item) => item.id === model) ?? models[0];
+    return {
+      goal,
+      planMode,
+      modelId: selected?.modelId ?? "",
+      modelLabel: selected?.label ?? "",
+      providerKind: selected?.providerKind ?? "",
+      messages: bubbles.map((b) => ({
+        clientId: b.clientId ?? b.id,
+        role: b.role,
+        content: b.content,
+        ...(b.images?.length ? { images: b.images } : {}),
+        modelId: b.modelId ?? "",
+        modelLabel: b.modelLabel ?? "",
+        usedReferences: b.usedReferences ?? [],
+        ...(b.kind ? { kind: b.kind } : {}),
+        executionStatus: b.executionStatus ?? "",
+        feedback: b.feedback ?? "",
+      })),
+    };
+  }, [bubbles, goal, planMode, model, models]);
+
+  const flushSessionSave = React.useCallback(async () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (!notebookId || !hydratedRef.current || !payloadRef.current) return;
+    try {
+      await saveAiSession(notebookId, payloadRef.current);
+    } catch {
+      // 会话保存为尽力而为，不影响分析流程。
+    }
+  }, [notebookId]);
+
+  // 按笔记加载历史会话与参考标题；切换笔记前先冲刷上一份会话草稿。
+  React.useEffect(() => {
+    if (!notebookId) return;
+    let cancelled = false;
+    hydratedRef.current = false;
+    setBubbles([]);
+    setGoal("");
+    setPlanMode(false);
+    setDismissedFeedback([]);
+    void (async () => {
+      try {
+        const [sessionData, fbData] = await Promise.all([
+          getAiSession(notebookId),
+          getReferenceFeedback(),
+        ]);
+        if (cancelled) return;
+        skipNextSaveRef.current = true;
+        setBubbles(
+          sessionData.messages
+            .filter((m) => m.role === "user" || m.role === "assistant")
+            .map((m: AiSessionMessage) => ({
+            id: m.clientId,
+            clientId: m.clientId,
+            role: m.role as "user" | "assistant",
+            content: m.content,
+            images: m.images,
+            modelId: m.modelId,
+            modelLabel: m.modelLabel,
+            usedReferences: m.usedReferences,
+            kind: m.kind,
+            executionStatus: m.executionStatus,
+            feedback: m.feedback,
+          }))
+        );
+        setGoal(sessionData.session?.goal ?? "");
+        setPlanMode(Boolean(sessionData.session?.planMode));
+        setFeedbackTitles(
+          Object.fromEntries(fbData.items.map((item) => [item.referenceId, item.title]))
+        );
+      } catch {
+        // 首次打开或网络异常时从空会话开始。
+      } finally {
+        if (!cancelled) hydratedRef.current = true;
+      }
+    })();
+    return () => {
+      cancelled = true;
+      void flushSessionSave();
+    };
+  }, [notebookId, flushSessionSave]);
+
+  // 对话、目标、计划模式变化时防抖写盘；服务端会保留已有采纳反馈与执行状态。
+  React.useEffect(() => {
+    if (!notebookId) return;
+    payloadRef.current = buildSessionPayload();
+    if (!hydratedRef.current) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      void flushSessionSave();
+    }, 700);
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, [bubbles, goal, planMode, model, models, notebookId, buildSessionPayload, flushSessionSave]);
+
+  // AI 生成单元执行完成后，把成功/失败信号写回最近一条助手消息。
+  React.useEffect(() => {
+    if (!executionSignal?.token) return;
+    const status = executionSignal.status;
+    setBubbles((current) => {
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        if (current[i].role === "assistant") {
+          if (current[i].executionStatus === status) return current;
+          return current.map((item, index) =>
+            index === i ? { ...item, executionStatus: status } : item
+          );
+        }
+      }
+      return current;
+    });
+  }, [executionSignal]);
 
   // 单元上的 AI 图标触发聚焦，并把该单元的输入与输出插入为引用芯片。
   React.useEffect(() => {
@@ -635,8 +794,10 @@ export function NotebookAiInput({
       .join("\n\n");
     const outgoing = [text, cellBlocks, fileBlocks].filter(Boolean).join("\n\n");
 
+    const clientId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const userBubble: Bubble = {
-      id: `u-${Date.now()}`,
+      id: clientId,
+      clientId,
       role: "user",
       content: outgoing,
       images: draft.images,
@@ -686,15 +847,20 @@ export function NotebookAiInput({
       if (result.usedReferences?.length) {
         toast.info(`本轮已参考 ${result.usedReferences.length} 条历史参考内容`);
       }
-      // 仅保留对话上下文（供 /compact 与 /export），回复正文直接落入笔记本单元。
+      // 仅保留对话上下文（供 /compact、/export 与采纳反馈），回复正文直接落入笔记本单元。
+      const assistantId = `a-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       setBubbles((current) => [
         ...current,
         {
-          id: `a-${Date.now()}`,
+          id: assistantId,
+          clientId: assistantId,
           role: "assistant",
           content: result.reply || "（无回复内容）",
           code: result.code || undefined,
           codeLanguage: result.codeLanguage || undefined,
+          modelId: selectedModel.modelId,
+          modelLabel: selectedModel.label,
+          usedReferences: result.usedReferences ?? [],
         },
       ]);
       onAiStreamEvent?.({
@@ -815,6 +981,43 @@ export function NotebookAiInput({
   const slashItems = [...addRows, ...commandRows];
   const panelVisible = sourceActive && slashItems.length > 0 && !permissionPicking;
 
+  /** 最近一条注入过参考内容、尚未反馈的助手消息，用于顺手采纳/无效。 */
+  const feedbackTarget = React.useMemo(() => {
+    for (let i = bubbles.length - 1; i >= 0; i -= 1) {
+      const item = bubbles[i];
+      if (
+        item.role === "assistant" &&
+        (item.usedReferences?.length ?? 0) > 0 &&
+        !item.feedback &&
+        item.clientId &&
+        !dismissedFeedback.includes(item.clientId)
+      ) {
+        return item;
+      }
+    }
+    return null;
+  }, [bubbles, dismissedFeedback]);
+
+  async function handleFeedback(value: "adopted" | "rejected") {
+    if (!notebookId || !feedbackTarget?.clientId) return;
+    const clientId = feedbackTarget.clientId;
+    try {
+      await submitAiFeedback({ notebookId, clientId, feedback: value });
+      setBubbles((current) =>
+        current.map((item) =>
+          item.clientId === clientId ? { ...item, feedback: value } : item
+        )
+      );
+      toast.success(
+        value === "adopted"
+          ? "已记录「采纳」，后续召回将优先推荐这类参考"
+          : "已记录「无效」，连续未采纳的参考将提示复核"
+      );
+    } catch (error) {
+      toast.error(`反馈提交失败：${errMsg(error)}`);
+    }
+  }
+
   /** /compact：把当前对话压缩为一条摘要气泡。 */
   async function runCompact() {
     if (!bubbles.length) {
@@ -843,12 +1046,16 @@ export function NotebookAiInput({
         language,
         model: selectedModel,
       });
+      const compactId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       setBubbles([
         {
-          id: `c-${Date.now()}`,
+          id: compactId,
+          clientId: compactId,
           role: "assistant",
           content: `【历史摘要】\n${result.reply || "（空摘要）"}`,
           kind: "compact",
+          modelId: selectedModel.modelId,
+          modelLabel: selectedModel.label,
         },
       ]);
       toast.success("对话已压缩为摘要");
@@ -859,22 +1066,40 @@ export function NotebookAiInput({
     }
   }
 
-  /** /export：把当前会话导出为 Markdown 文件下载。 */
+  /** /export：把已落库的当前会话导出为 Markdown，附带模型与参考版本追溯。 */
   function runExport() {
     const lines: string[] = [
       "# AI 会话记录",
-      `- 时间：${new Date().toLocaleString()}`,
+      `- 导出时间：${new Date().toLocaleString()}`,
       ...(selectedModel
-        ? [`- 模型：${selectedModel.providerName} / ${selectedModel.label}`]
+        ? [`- 当前模型：${selectedModel.providerName} / ${selectedModel.label}`]
         : []),
       ...(goal ? [`- 任务目标：${goal}`] : []),
       ...(planMode ? ["- 计划模式：开"] : []),
+      ...(notebookId ? [`- 所属笔记：#${notebookId}`] : []),
       "",
       "---",
       "",
     ];
     for (const bubble of bubbles) {
       lines.push(`## ${bubble.role === "user" ? "👤 用户" : "🤖 助手"}`);
+      if (bubble.role === "assistant" && (bubble.modelLabel || bubble.modelId)) {
+        lines.push(`- 模型版本：${bubble.modelLabel || bubble.modelId}`);
+      }
+      if (bubble.usedReferences?.length) {
+        const names = bubble.usedReferences
+          .map((id) => `#${id} ${feedbackTitles[id] || ""}`.trim())
+          .join("、");
+        lines.push(`- 本轮参考：${names}`);
+      }
+      if (bubble.executionStatus) {
+        lines.push(
+          `- 代码执行：${bubble.executionStatus === "success" ? "通过" : "失败"}`
+        );
+      }
+      if (bubble.feedback) {
+        lines.push(`- 采纳反馈：${bubble.feedback === "adopted" ? "采纳" : "无效"}`);
+      }
       if (bubble.images?.length) lines.push(`（含 ${bubble.images.length} 张截图）`);
       if (bubble.files?.length) {
         lines.push(bubble.files.map((f) => `（附加文件：${f.name}）`).join(" "));
@@ -1053,6 +1278,66 @@ export function NotebookAiInput({
                 )}
               </div>
             )}
+            {/* 采纳反馈条：本轮已注入参考内容时顺手标记采纳/无效，回流优化召回排序 */}
+            {feedbackTarget && !sending && (
+              <div className="mb-2 flex flex-wrap items-center gap-1.5 rounded-md border border-violet-100 bg-violet-50/70 px-2.5 py-1 text-[11px] text-violet-700">
+                <Bookmark className="h-3 w-3 shrink-0 text-violet-500" />
+                <span className="shrink-0">
+                  本轮参考 {feedbackTarget.usedReferences?.length ?? 0} 条
+                </span>
+                <span
+                  className="max-w-[240px] truncate text-violet-500"
+                  title={feedbackTarget.usedReferences
+                    ?.map((id) => `#${id} ${feedbackTitles[id] ?? ""}`.trim())
+                    .join("、")}
+                >
+                  {feedbackTarget.usedReferences
+                    ?.slice(0, 3)
+                    .map((id) => `#${id} ${feedbackTitles[id] ?? ""}`.trim())
+                    .join("、")}
+                </span>
+                {feedbackTarget.executionStatus && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] ${
+                      feedbackTarget.executionStatus === "success"
+                        ? "bg-emerald-100 text-emerald-700"
+                        : "bg-rose-100 text-rose-700"
+                    }`}
+                  >
+                    代码{feedbackTarget.executionStatus === "success" ? "执行通过" : "执行失败"}
+                  </span>
+                )}
+                <div className="ml-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    title="标记本轮参考有效，后续优先召回"
+                    onClick={() => void handleFeedback("adopted")}
+                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-violet-700 transition-colors hover:bg-violet-100"
+                  >
+                    <ThumbsUp className="h-3 w-3" /> 采纳
+                  </button>
+                  <button
+                    type="button"
+                    title="标记本轮参考无效，连续未采纳将提示复核"
+                    onClick={() => void handleFeedback("rejected")}
+                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-500 transition-colors hover:bg-white hover:text-rose-600"
+                  >
+                    <ThumbsDown className="h-3 w-3" /> 无效
+                  </button>
+                  <button
+                    type="button"
+                    title="忽略本次反馈"
+                    onClick={() =>
+                      feedbackTarget.clientId &&
+                      setDismissedFeedback((current) => [...current, feedbackTarget.clientId!])
+                    }
+                    className="rounded p-0.5 text-slate-400 hover:text-slate-600"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
             {/* 富文本输入区：文字与内嵌附件芯片混排，支持粘贴截图 */}
             <div
               ref={editorRef}
@@ -1209,6 +1494,19 @@ export function NotebookAiInput({
                                 <span className="min-w-0 flex-1 truncate text-slate-700">
                                   {item.title}
                                 </span>
+                                {item.needsReview && (
+                                  <span
+                                    className="shrink-0 rounded bg-amber-50 px-1 py-0.5 text-[10px] text-amber-700"
+                                    title="连续多次未被采纳，建议复核"
+                                  >
+                                    待复核
+                                  </span>
+                                )}
+                                {item.adoptedCount + item.rejectedCount > 0 && (
+                                  <span className="shrink-0 text-[10px] text-slate-400">
+                                    {Math.round(item.adoptionRate * 100)}%
+                                  </span>
+                                )}
                                 {item.isDefault && (
                                   <span className="shrink-0 rounded bg-emerald-50 px-1 py-0.5 text-[10px] text-emerald-600">
                                     默认

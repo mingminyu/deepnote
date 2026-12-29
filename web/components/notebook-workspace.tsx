@@ -198,7 +198,17 @@ export default function NotebookWorkspace() {
   const [terminalSessions, setTerminalSessions] = React.useState<TerminalSession[]>([]);
   const [activeTerminalId, setActiveTerminalId] = React.useState(0);
   const terminalSeqRef = React.useRef(0);
+  /** AI 生成单元执行完成信号，驱动采纳反馈条展示执行结果。 */
+  const [aiExecutionSignal, setAiExecutionSignal] = React.useState<{
+    token: number;
+    status: "success" | "error";
+  } | null>(null);
+  const aiExecSeqRef = React.useRef(0);
   const { confirm, confirmDialog } = useConfirm();
+
+  function notifyAiExecution(status: "success" | "error") {
+    setAiExecutionSignal({ token: (aiExecSeqRef.current += 1), status });
+  }
 
   function commitTitleEdit() {
     setTitleEditing(false);
@@ -1061,6 +1071,7 @@ export default function NotebookWorkspace() {
         );
         if (controller.signal.aborted) return;
         patchCell(cellId, { sqlResult: result });
+        if (cell.aiGenerated) notifyAiExecution(result.ok ? "success" : "error");
         if (!result.ok) toast.error(`SQL 执行失败：${result.error?.message ?? "未知错误"}`);
         return;
       }
@@ -1119,6 +1130,13 @@ export default function NotebookWorkspace() {
         startedAt: result.started_at,
         durationMs: result.duration_ms,
       });
+      if (cell.aiGenerated) {
+        notifyAiExecution(
+          result.outputs.some((output) => output.output_type === "error")
+            ? "error"
+            : "success"
+        );
+      }
       if (stopped) toast.info("已停止运行");
     } catch (error) {
       if (!controller.signal.aborted) toast.error(errMsg(error));
@@ -1787,6 +1805,8 @@ export default function NotebookWorkspace() {
                       onAiStreamEvent={handleAiStreamEvent}
                       autoRecall={autoRecall}
                       onAutoRecallChange={setAutoRecall}
+                      notebookId={notebook.id}
+                      executionSignal={aiExecutionSignal}
                       bare
                     />
                   }

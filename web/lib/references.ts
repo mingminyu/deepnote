@@ -16,6 +16,11 @@ export interface ReferenceItem {
   sourceCellId: string;
   isDefault: boolean;
   embeddingReady: boolean;
+  adoptedCount: number;
+  rejectedCount: number;
+  adoptionRate: number;
+  needsReview: boolean;
+  lastFeedbackAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -34,6 +39,11 @@ export interface ReferenceMeta {
   categories: { name: string; count: number }[];
   embeddingAvailable: boolean;
   embeddingModel: string;
+  feedbackSummary?: {
+    totalFeedback: number;
+    needsReviewCount: number;
+    reviewThreshold: number;
+  };
 }
 
 export interface ReferenceCreateInput {

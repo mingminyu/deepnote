@@ -32,6 +32,8 @@ MAX_OUTPUT_CHARS = 20_000
 MAX_TITLE_CHARS = 120
 MAX_CONTEXT_CHARS = 24_000
 MAX_ITEM_CHARS = 12_000
+# 连续 N 次未被采纳即提示复核（采纳反馈闭环 P-01）。
+REVIEW_REJECT_STREAK = 3
 
 _SQL_TABLE_RE = re.compile(
     r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+([A-Za-z_][\w.]*)", re.IGNORECASE
@@ -77,11 +79,69 @@ class RecallPayload(BaseModel):
     topN: int = Field(default=12, ge=1, le=40)
 
 
-def public_reference(row: sqlite3.Row) -> dict[str, Any]:
+def feedback_stats(conn: sqlite3.Connection, owner_id: int) -> dict[int, dict[str, Any]]:
+    """Aggregate adoption feedback per reference owned by the user.
+
+    ``needsReview`` is set when the latest consecutive rejections reach
+    ``REVIEW_REJECT_STREAK`` or at least 2/3 of >=3 uses were rejected.
+    """
+    rows = conn.execute(
+        "SELECT f.reference_id, f.status, f.updated_at, f.id "
+        "FROM reference_feedback f "
+        "JOIN model_references r ON r.id = f.reference_id "
+        "AND r.owner_id = ? AND r.deleted_at IS NULL "
+        "WHERE f.user_id = ? ORDER BY f.reference_id, f.id",
+        (owner_id, owner_id),
+    ).fetchall()
+    grouped: dict[int, list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(int(row["reference_id"]), []).append(row)
+    result: dict[int, dict[str, Any]] = {}
+    for ref_id, events in grouped.items():
+        adopted = sum(1 for e in events if e["status"] == "adopted")
+        rejected = len(events) - adopted
+        streak = 0
+        for event in reversed(events):
+            if event["status"] == "rejected":
+                streak += 1
+            else:
+                break
+        total = len(events)
+        needs_review = streak >= REVIEW_REJECT_STREAK or (
+            total >= 3 and rejected >= 2 and rejected / total >= 0.67
+        )
+        result[ref_id] = {
+            "adopted": adopted,
+            "rejected": rejected,
+            "total": total,
+            "adoptionRate": round(adopted / total, 2) if total else 0.0,
+            "rejectedStreak": streak,
+            "needsReview": needs_review,
+            "lastFeedbackAt": events[-1]["updated_at"],
+        }
+    return result
+
+
+def apply_feedback_boost(
+    scores: dict[int, float], stats: dict[int, dict[str, Any]]
+) -> None:
+    """Nudge reciprocal-rank recall scores using adoption signals (in place)."""
+    for ref_id in scores:
+        item = stats.get(ref_id)
+        if not item:
+            continue
+        signal = (item["adopted"] - 1.5 * item["rejected"]) / (item["total"] + 2)
+        scores[ref_id] += 0.012 * max(-1.0, min(1.0, signal))
+
+
+def public_reference(
+    row: sqlite3.Row, stats: dict[int, dict[str, Any]] | None = None
+) -> dict[str, Any]:
     try:
         metadata = json.loads(row["metadata_json"] or "{}")
     except (TypeError, ValueError):
         metadata = {}
+    item = (stats or {}).get(int(row["id"]), {})
     return {
         "id": row["id"],
         "title": row["title"],
@@ -96,6 +156,11 @@ def public_reference(row: sqlite3.Row) -> dict[str, Any]:
         "sourceCellId": row["source_cell_id"],
         "isDefault": bool(row["is_default"]),
         "embeddingReady": bool(row["embedding_model"] == EMBEDDING_MODEL_ID and row["embedding"]),
+        "adoptedCount": item.get("adopted", 0),
+        "rejectedCount": item.get("rejected", 0),
+        "adoptionRate": item.get("adoptionRate", 0.0),
+        "needsReview": item.get("needsReview", False),
+        "lastFeedbackAt": item.get("lastFeedbackAt"),
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
     }
@@ -216,6 +281,7 @@ def recall_candidates(
         scores[ref_id] = scores.get(ref_id, 0.0) + 1.0 / (rank + 60)
     for rank, ref_id in enumerate(keyword_ids):
         scores[ref_id] = scores.get(ref_id, 0.0) + 1.0 / (rank + 60)
+    apply_feedback_boost(scores, feedback_stats(conn, owner_id))
     return [ref_id for ref_id, _ in sorted(scores.items(), key=lambda item: item[1], reverse=True)[:top_n]]
 
 
@@ -296,11 +362,17 @@ def get_reference_meta(user: dict[str, Any] = Depends(require(VIEW_PERM))):
             "SELECT COUNT(*) FROM model_references WHERE owner_id = ? AND deleted_at IS NULL",
             (user["id"],),
         ).fetchone()[0]
+        stats = feedback_stats(conn, user["id"])
         return {
             "total": total,
             "categories": [{"name": r["category"] or "未分类", "count": r["cnt"]} for r in rows],
             "embeddingAvailable": is_available(),
             "embeddingModel": EMBEDDING_MODEL_ID,
+            "feedbackSummary": {
+                "totalFeedback": sum(item["total"] for item in stats.values()),
+                "needsReviewCount": sum(1 for item in stats.values() if item["needsReview"]),
+                "reviewThreshold": REVIEW_REJECT_STREAK,
+            },
         }
 
 
@@ -320,7 +392,8 @@ def recall_references(
                 (*ids, user["id"]),
             ).fetchall()
             by_id = {r["id"]: r for r in found}
-            rows = [public_reference(by_id[i]) for i in ids if i in by_id]
+            stats = feedback_stats(conn, user["id"])
+            rows = [public_reference(by_id[i], stats) for i in ids if i in by_id]
         return {"items": rows}
 
 
@@ -348,7 +421,8 @@ def list_references(
             "SELECT * FROM model_references WHERE " + " AND ".join(clauses) + " ORDER BY is_default DESC, updated_at DESC, id DESC",
             params,
         ).fetchall()
-        return {"items": [public_reference(r) for r in rows]}
+        stats = feedback_stats(conn, user["id"])
+        return {"items": [public_reference(r, stats) for r in rows]}
 
 
 @router.post("/references", status_code=201)
@@ -436,7 +510,9 @@ def get_reference_source(ref_id: int, user: dict[str, Any] = Depends(require(VIE
 @router.get("/references/{ref_id}")
 def get_reference(ref_id: int, user: dict[str, Any] = Depends(require(VIEW_PERM))):
     with connect() as conn:
-        return public_reference(_get_owned(conn, ref_id, user["id"]))
+        return public_reference(
+            _get_owned(conn, ref_id, user["id"]), feedback_stats(conn, user["id"])
+        )
 
 
 @router.put("/references/{ref_id}")

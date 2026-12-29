@@ -79,6 +79,7 @@ export function ReferenceManager() {
   const [debounced, setDebounced] = React.useState("");
   const [category, setCategory] = React.useState("all");
   const [language, setLanguage] = React.useState("all");
+  const [onlyReview, setOnlyReview] = React.useState(false);
   const [editing, setEditing] = React.useState<ReferenceItem | null>(null);
   const [editTitle, setEditTitle] = React.useState("");
   const [editCategory, setEditCategory] = React.useState("");
@@ -278,6 +279,8 @@ export function ReferenceManager() {
     );
   }
 
+  const visibleItems = onlyReview ? items.filter((item) => item.needsReview) : items;
+
   return (
     <div className="space-y-4">
       <div>
@@ -291,11 +294,34 @@ export function ReferenceManager() {
           <Bookmark className="h-4 w-4 text-emerald-600" />
           共 {meta?.total ?? items.length} 条参考内容，来自 notebook 单元格的快照。
         </div>
-        <Badge variant="outline" className="gap-1 text-xs">
-          <Sparkles className="h-3 w-3 text-violet-500" />
-          {meta?.embeddingAvailable ? "本地向量召回已启用" : "向量未启用（关键词召回）"}
-        </Badge>
+        <div className="flex items-center gap-2">
+          {(meta?.feedbackSummary?.totalFeedback ?? 0) > 0 && (
+            <Badge variant="outline" className="text-xs text-slate-500">
+              采纳反馈 {meta?.feedbackSummary?.totalFeedback} 次
+            </Badge>
+          )}
+          <Badge variant="outline" className="gap-1 text-xs">
+            <Sparkles className="h-3 w-3 text-violet-500" />
+            {meta?.embeddingAvailable ? "本地向量召回已启用" : "向量未启用（关键词召回）"}
+          </Badge>
+        </div>
       </div>
+
+      {(meta?.feedbackSummary?.needsReviewCount ?? 0) > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          <span>
+            有 {meta?.feedbackSummary?.needsReviewCount} 条参考内容近期复用未被采纳，建议复核口径或更新代码。
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-6 border-amber-300 bg-white px-2 text-[11px] text-amber-800"
+            onClick={() => setOnlyReview((value) => !value)}
+          >
+            {onlyReview ? "显示全部" : "只看待复核"}
+          </Button>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative w-64">
@@ -354,14 +380,16 @@ export function ReferenceManager() {
                   <Loader2 className="mx-auto mb-2 h-4 w-4 animate-spin" /> 加载中…
                 </TableCell>
               </TableRow>
-            ) : items.length === 0 ? (
+            ) : visibleItems.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={7} className="py-12 text-center text-xs text-slate-400">
-                  暂无参考内容，可在数据分析 notebook 的单元工具条点击「存入参考」。
+                  {onlyReview
+                    ? "暂无待复核的参考内容。"
+                    : "暂无参考内容，可在数据分析 notebook 的单元工具条点击「存入参考」。"}
                 </TableCell>
               </TableRow>
             ) : (
-              items.map((item) => (
+              visibleItems.map((item) => (
                 <TableRow key={item.id}>
                   <TableCell>
                     <div className="font-medium text-slate-800">{item.title}</div>
@@ -374,6 +402,24 @@ export function ReferenceManager() {
                       {item.category && (
                         <Badge variant="secondary" className="text-[10px]">
                           {item.category}
+                        </Badge>
+                      )}
+                      {item.adoptedCount + item.rejectedCount > 0 && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] text-slate-500"
+                          title={`采纳 ${item.adoptedCount} 次 / 无效 ${item.rejectedCount} 次`}
+                        >
+                          采纳率 {Math.round(item.adoptionRate * 100)}%
+                        </Badge>
+                      )}
+                      {item.needsReview && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-300 bg-amber-50 text-[10px] text-amber-700"
+                          title="连续多次复用未被采纳，建议复核"
+                        >
+                          待复核
                         </Badge>
                       )}
                       {renderSourceButton(item, true)}
@@ -417,7 +463,13 @@ export function ReferenceManager() {
           <DialogHeader>
             <DialogTitle>参考内容详情</DialogTitle>
             <DialogDescription>
-              {editing ? `ID ${editing.id} · 更新于 ${formatTime(editing.updatedAt)}` : ""}
+              {editing
+                ? `ID ${editing.id} · 更新于 ${formatTime(editing.updatedAt)}${
+                    editing.adoptedCount + editing.rejectedCount > 0
+                      ? ` · 采纳 ${editing.adoptedCount} 次 / 无效 ${editing.rejectedCount} 次${editing.needsReview ? "（待复核）" : ""}`
+                      : ""
+                  }`
+                : ""}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 py-2">

@@ -492,6 +492,61 @@ CREATE TABLE IF NOT EXISTS notebook_templates (
 );
 CREATE INDEX IF NOT EXISTS idx_notebook_templates_owner ON notebook_templates(owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS idx_notebook_templates_category ON notebook_templates(category, deleted_at);
+
+-- AI conversation persistence per notebook (one active session per notebook+user).
+-- Only model identity is stored; API keys stay in the browser's model config.
+CREATE TABLE IF NOT EXISTS ai_chat_sessions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    notebook_id   INTEGER NOT NULL,
+    user_id       INTEGER NOT NULL,
+    goal          TEXT NOT NULL DEFAULT '',
+    plan_mode     INTEGER NOT NULL DEFAULT 0,
+    model_id      TEXT NOT NULL DEFAULT '',
+    model_label   TEXT NOT NULL DEFAULT '',
+    provider_kind TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    deleted_at    TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ai_chat_sessions_active
+    ON ai_chat_sessions(notebook_id, user_id) WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS ai_chat_messages (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id           INTEGER NOT NULL,
+    client_id            TEXT NOT NULL,
+    role                 TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+    content              TEXT NOT NULL DEFAULT '',
+    images_json          TEXT NOT NULL DEFAULT '[]',
+    model_id             TEXT NOT NULL DEFAULT '',
+    model_label          TEXT NOT NULL DEFAULT '',
+    used_references_json TEXT NOT NULL DEFAULT '[]',
+    execution_status     TEXT NOT NULL DEFAULT '',
+    feedback             TEXT NOT NULL DEFAULT ''
+                         CHECK (feedback IN ('', 'adopted', 'rejected')),
+    feedback_at          TEXT,
+    created_at           TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ai_chat_messages_client
+    ON ai_chat_messages(session_id, client_id);
+CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_session ON ai_chat_messages(session_id, id);
+
+-- Appendable reuse feedback per assistant message and injected reference.
+-- Drives adoption-weighted recall and stale-reference review prompts.
+CREATE TABLE IF NOT EXISTS reference_feedback (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    notebook_id   INTEGER NOT NULL,
+    client_id     TEXT NOT NULL,
+    reference_id  INTEGER NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('adopted', 'rejected')),
+    source        TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'auto_exec')),
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_reference_feedback_target
+    ON reference_feedback(user_id, client_id, reference_id);
+CREATE INDEX IF NOT EXISTS idx_reference_feedback_ref ON reference_feedback(reference_id, status);
 """
 
 # Sibling-name uniqueness applies to *live* rows only so items sitting in the
