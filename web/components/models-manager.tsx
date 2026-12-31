@@ -43,7 +43,9 @@ import {
 } from "@/components/ui/tooltip";
 import {
   MODEL_PROVIDERS_STORAGE_KEY,
+  fetchModelProviders,
   loadModelProviders,
+  saveModelProviders,
   type ConfiguredModel,
   type ModelEntry,
   type ModelProvider,
@@ -701,18 +703,76 @@ function AddProviderDialog({
 }
 
 export function ModelsManager() {
-  const [providers, setProviders] = React.useState<ModelProvider[]>(loadModelProviders);
+  // 服务端为唯一数据源；首次进入时若本地有旧配置（历史 localStorage 版）则自动迁移。
+  const [providers, setProviders] = React.useState<ModelProvider[]>([]);
+  const [loaded, setLoaded] = React.useState(false);
   const [dialogOpen, setDialogOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<ModelProvider | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<ModelProvider | null>(null);
 
+  const providersRef = React.useRef<ModelProvider[]>(providers);
+  providersRef.current = providers;
+  const savingRef = React.useRef(false);
+  const pendingSaveRef = React.useRef(false);
+
+  // 串行保存：编辑进行中再有变更则等当前请求结束后补存最新值。
+  const persistRemote = React.useCallback(() => {
+    if (savingRef.current) {
+      pendingSaveRef.current = true;
+      return;
+    }
+    savingRef.current = true;
+    saveModelProviders(providersRef.current)
+      .catch(() => toast.error("模型提供商配置保存失败，请重试或检查服务是否可用"))
+      .finally(() => {
+        savingRef.current = false;
+        if (pendingSaveRef.current) {
+          pendingSaveRef.current = false;
+          persistRemote();
+        }
+      });
+  }, []);
+
+  // 首次加载：服务端优先；服务端为空且本地有旧配置（历史 localStorage 版）时自动迁移。
   React.useEffect(() => {
+    let active = true;
+    fetchModelProviders()
+      .then((result) => {
+        if (!active) return;
+        if ((result.providers ?? []).length > 0) {
+          setProviders(result.providers);
+        } else {
+          const local = loadModelProviders();
+          if (local.length > 0) {
+            setProviders(local);
+            persistRemote();
+          }
+        }
+      })
+      .catch(() => {
+        // 服务不可用时回退本地旧配置，保证页面可看可改（联网后经保存效果同步）。
+        if (active) setProviders(loadModelProviders());
+      })
+      .finally(() => {
+        if (active) setLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+    // persistRemote 为稳定引用。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 配置变更：镜像 localStorage（保持 AI 输入框 storage 事件联动）+ 保存到服务端。
+  React.useEffect(() => {
+    if (!loaded) return;
     try {
       window.localStorage.setItem(MODEL_PROVIDERS_STORAGE_KEY, JSON.stringify(providers));
     } catch {
       // ignore quota / privacy errors
     }
-  }, [providers]);
+    persistRemote();
+  }, [providers, loaded, persistRemote]);
 
   function openAdd() {
     setEditing(null);

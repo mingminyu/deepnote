@@ -300,9 +300,24 @@ export function ReferenceManager() {
               采纳反馈 {meta?.feedbackSummary?.totalFeedback} 次
             </Badge>
           )}
-          <Badge variant="outline" className="gap-1 text-xs">
+          <Badge
+            variant="outline"
+            className={`gap-1 text-xs ${
+              meta?.embeddingAvailable
+                ? ""
+                : "cursor-help border-amber-200 bg-amber-50 text-amber-800"
+            }`}
+            title={
+              meta?.embeddingAvailable
+                ? undefined
+                : meta?.embeddingUnavailableReason ||
+                  "本地向量运行时不可用，当前使用关键词召回"
+            }
+          >
             <Sparkles className="h-3 w-3 text-violet-500" />
-            {meta?.embeddingAvailable ? "本地向量召回已启用" : "向量未启用（关键词召回）"}
+            {meta?.embeddingAvailable
+              ? "本地向量召回已启用"
+              : `向量未启用${meta?.embeddingUnavailableReason ? `：${meta.embeddingUnavailableReason}` : "（关键词召回）"}`}
           </Badge>
         </div>
       </div>

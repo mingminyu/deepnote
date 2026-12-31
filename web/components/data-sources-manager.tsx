@@ -243,7 +243,7 @@ export function DataSourcesManager() {
                 if (canCreate) {
                   actions.push(
                     <DropdownMenuItem key="duplicate" onSelect={() => void duplicateSource(row)}>
-                      <Copy /> 复制为我的连接
+                      <Copy /> 复制连接
                     </DropdownMenuItem>
                   );
                 }

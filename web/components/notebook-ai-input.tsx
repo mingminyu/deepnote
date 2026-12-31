@@ -18,8 +18,6 @@ import {
   ShieldCheck,
   Square,
   Target,
-  ThumbsDown,
-  ThumbsUp,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -35,7 +33,9 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import {
+  fetchModelProviders,
   getConfiguredModels,
+  getConfiguredModelsFrom,
   MODEL_PROVIDERS_STORAGE_KEY,
   type ConfiguredModel,
 } from "@/lib/model-providers";
@@ -51,7 +51,6 @@ import {
   getAiSession,
   getReferenceFeedback,
   saveAiSession,
-  submitAiFeedback,
   type AiSessionMessage,
   type AiSessionPayload,
 } from "@/lib/ai-session";
@@ -172,9 +171,15 @@ interface NotebookAiInputProps {
   onAiStreamEvent?: (event: AiStreamEvent) => void;
   /** 由底部统一面板承载外框时，省略自身的圆角/边框/阴影。 */
   bare?: boolean;
-  /** 是否开启历史参考内容自动召回。 */
+  /** 是否开启历史参考内容自动召回（一次性混合检索）。 */
   autoRecall?: boolean;
   onAutoRecallChange?: (value: boolean) => void;
+  /** Agentic 模式：模型通过 search_references 工具自主多轮检索（与自动召回互斥）。 */
+  agenticRecall?: boolean;
+  onAgenticRecallChange?: (value: boolean) => void;
+  /** Agentic 模式下将数据字典外挂为知识库（search_data_dictionary 工具）。 */
+  dictionaryKnowledge?: boolean;
+  onDictionaryKnowledgeChange?: (value: boolean) => void;
   /** 当前笔记 ID，传入后 AI 会话按笔记落库并在重开时恢复。 */
   notebookId?: number;
   /** AI 生成单元执行完成信号，用于记录执行成功/失败并提示采纳反馈。 */
@@ -196,6 +201,10 @@ export function NotebookAiInput({
   bare = false,
   autoRecall = true,
   onAutoRecallChange,
+  agenticRecall = false,
+  onAgenticRecallChange,
+  dictionaryKnowledge = false,
+  onDictionaryKnowledgeChange,
   notebookId,
   executionSignal = null,
 }: NotebookAiInputProps) {
@@ -208,6 +217,8 @@ export function NotebookAiInput({
   const [bubbles, setBubbles] = React.useState<Bubble[]>([]);
   const [sending, setSending] = React.useState(false);
   const abortRef = React.useRef<AbortController | null>(null);
+  /** Agentic 检索进度（status 事件），显示在发送态头部。 */
+  const [agenticStatus, setAgenticStatus] = React.useState("");
   /** 内嵌附件数据（芯片 id -> 附件）。 */
   const attsRef = React.useRef<Map<string, Attachment>>(new Map());
   /** 上次上报的引用单元集合，避免逐字输入时重复触发父组件重渲染。 */
@@ -247,7 +258,6 @@ export function NotebookAiInput({
   const saveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const payloadRef = React.useRef<AiSessionPayload | null>(null);
   const [feedbackTitles, setFeedbackTitles] = React.useState<Record<number, string>>({});
-  const [dismissedFeedback, setDismissedFeedback] = React.useState<string[]>([]);
 
   function toggleReferenceId(id: number) {
     const next = selectedRefIds.includes(id)
@@ -274,10 +284,9 @@ export function NotebookAiInput({
     void loadReferences(refQuery);
   }, [refPickerOpen, refQuery, loadReferences]);
 
-  // 首次挂载读取配置；监听 storage 事件实现同标签页内的实时联动。
+  // 首次挂载读取配置（服务端优先，本地镜像兜底）；storage 事件实现跨页联动。
   React.useEffect(() => {
-    function refresh() {
-      const list = getConfiguredModels();
+    function apply(list: ConfiguredModel[]) {
       setModels(list);
       setModel((current) => {
         if (current && list.some((item) => item.id === current)) return current;
@@ -291,6 +300,15 @@ export function NotebookAiInput({
         const next = list.find((item) => item.id === saved)?.id ?? list[0]?.id ?? "";
         return next;
       });
+    }
+    function refresh() {
+      // 本地镜像立即生效（模型管理页保存时会同步写入），再以服务端配置为准异步刷新。
+      apply(getConfiguredModels());
+      void fetchModelProviders()
+        .then((result) => apply(getConfiguredModelsFrom(result.providers ?? [])))
+        .catch(() => {
+          // 服务不可用时保留本地镜像结果
+        });
     }
     refresh();
     function onStorage(event: StorageEvent) {
@@ -345,7 +363,6 @@ export function NotebookAiInput({
     setBubbles([]);
     setGoal("");
     setPlanMode(false);
-    setDismissedFeedback([]);
     void (async () => {
       try {
         const [sessionData, fbData] = await Promise.all([
@@ -669,25 +686,43 @@ export function NotebookAiInput({
       toast.error(`「${file.name}」超过 200KB，无法附加`);
       return;
     }
+    // 先按 UTF-8 解码；出现 U+FFFD（中文 Windows 下常见的 GBK 文件）时改用 GBK
+    // 重试——否则模型拿到的是乱码，只能"写一段读文件的代码"而无法基于内容回答。
     const reader = new FileReader();
     reader.onload = () => {
-      const content = String(reader.result ?? "");
+      const buffer = reader.result as ArrayBuffer;
+      let content = new TextDecoder("utf-8", { fatal: false }).decode(buffer);
+      let encoding = "UTF-8";
+      if (content.includes("\uFFFD")) {
+        try {
+          const gbk = new TextDecoder("gbk", { fatal: false }).decode(buffer);
+          if (!gbk.includes("\uFFFD")) {
+            content = gbk;
+            encoding = "GBK";
+          }
+        } catch {
+          // 浏览器不支持 GBK 解码时保留 UTF-8 结果
+        }
+      }
+      const truncated = content.length > MAX_TEXT_FILE_CHARS;
       insertChip({
         id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: file.name,
-        mime: file.type || "text/plain",
+        mime:
+          encoding === "GBK"
+            ? "text/plain; charset=gbk"
+            : file.type || "text/plain",
         size: file.size,
         kind: "text",
-        text:
-          content.length > MAX_TEXT_FILE_CHARS
-            ? content.slice(0, MAX_TEXT_FILE_CHARS)
-            : content,
+        text: truncated ? content.slice(0, MAX_TEXT_FILE_CHARS) : content,
       });
-      if (content.length > MAX_TEXT_FILE_CHARS) {
-        toast.info(`「${file.name}」内容较长，已截断到前 ${MAX_TEXT_FILE_CHARS} 字符`);
+      if (truncated) {
+        toast.info(
+          `「${file.name}」内容较长，已截断到前 ${MAX_TEXT_FILE_CHARS} 字符`
+        );
       }
     };
-    reader.readAsText(file);
+    reader.readAsArrayBuffer(file);
   }
 
   /** 粘贴截图：在光标处插入内嵌芯片；纯文本粘贴不受影响。 */
@@ -781,16 +816,22 @@ export function NotebookAiInput({
     }
 
     // 引用单元格的输入与输出、附加的文本文件内容拼进消息正文；截图走独立的 images 字段。
+    // markdown 单元内容以原文嵌入（不包代码围栏），模型引用时才会以 Markdown 而非代码块呈现。
+    // 文件附件附带明确指令：模型应基于文件内容直接回答，而不是编写读取该文件的脚本。
     const cellBlocks = draft.cells
-      .map(
-        (a) =>
-          `[引用单元格：${a.name}]\n--- 输入 ---\n\`\`\`${
-            a.cellLanguage ?? ""
-          }\n${a.cellInput ?? ""}\n\`\`\`\n--- 输出 ---\n\`\`\`\n${a.cellOutput ?? ""}\n\`\`\``
-      )
+      .map((a) => {
+        const input =
+          a.cellLanguage === "markdown"
+            ? a.cellInput ?? ""
+            : `\`\`\`${a.cellLanguage ?? ""}\n${a.cellInput ?? ""}\n\`\`\``;
+        return `[引用单元格：${a.name}]\n--- 输入 ---\n${input}\n--- 输出 ---\n\`\`\`\n${a.cellOutput ?? ""}\n\`\`\``;
+      })
       .join("\n\n");
     const fileBlocks = draft.files
-      .map((a) => `[附加文件：${a.name}]\n\`\`\`\n${a.text}\n\`\`\``)
+      .map(
+        (a) =>
+          `[附加文件：${a.name}（${a.size} 字节）]\n以下是该文件的完整内容，已随消息附加。\n\`\`\`\n${a.text}\n\`\`\`\n回答与该文件相关的问题（如统计行数、解释或定位具体函数）时，请直接基于以上文件内容作答；仅当用户明确要求编写脚本时才输出代码。`
+      )
       .join("\n\n");
     const outgoing = [text, cellBlocks, fileBlocks].filter(Boolean).join("\n\n");
 
@@ -828,6 +869,7 @@ export function NotebookAiInput({
     setSending(true);
     const controller = new AbortController();
     abortRef.current = controller;
+    setAgenticStatus("");
     onAiStreamEvent?.({ type: "start" });
     try {
       const result = await streamChatWithAI(
@@ -837,13 +879,17 @@ export function NotebookAiInput({
           language,
           model: selectedModel,
           referenceIds: selectedRefIdsRef.current,
-          autoRecall,
+          autoRecall: autoRecall && !agenticRecall,
+          agenticRecall,
+          dictionaryKnowledge: dictionaryKnowledge && agenticRecall,
         },
         (delta) => onAiStreamEvent?.({ type: "delta", text: delta }),
-        controller.signal
+        controller.signal,
+        (text) => setAgenticStatus(text)
       );
       selectedRefIdsRef.current = [];
       setSelectedRefIds([]);
+      setAgenticStatus("");
       if (result.usedReferences?.length) {
         toast.info(`本轮已参考 ${result.usedReferences.length} 条历史参考内容`);
       }
@@ -867,6 +913,9 @@ export function NotebookAiInput({
         type: "done",
         reply: result.reply,
         model: selectedModel.label,
+        clientId,
+        referenceDetails: result.referenceDetails ?? [],
+        agentSteps: result.agentSteps ?? [],
       });
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
@@ -882,6 +931,7 @@ export function NotebookAiInput({
     } finally {
       abortRef.current = null;
       setSending(false);
+      setAgenticStatus("");
     }
   }
 
@@ -980,43 +1030,6 @@ export function NotebookAiInput({
     : [];
   const slashItems = [...addRows, ...commandRows];
   const panelVisible = sourceActive && slashItems.length > 0 && !permissionPicking;
-
-  /** 最近一条注入过参考内容、尚未反馈的助手消息，用于顺手采纳/无效。 */
-  const feedbackTarget = React.useMemo(() => {
-    for (let i = bubbles.length - 1; i >= 0; i -= 1) {
-      const item = bubbles[i];
-      if (
-        item.role === "assistant" &&
-        (item.usedReferences?.length ?? 0) > 0 &&
-        !item.feedback &&
-        item.clientId &&
-        !dismissedFeedback.includes(item.clientId)
-      ) {
-        return item;
-      }
-    }
-    return null;
-  }, [bubbles, dismissedFeedback]);
-
-  async function handleFeedback(value: "adopted" | "rejected") {
-    if (!notebookId || !feedbackTarget?.clientId) return;
-    const clientId = feedbackTarget.clientId;
-    try {
-      await submitAiFeedback({ notebookId, clientId, feedback: value });
-      setBubbles((current) =>
-        current.map((item) =>
-          item.clientId === clientId ? { ...item, feedback: value } : item
-        )
-      );
-      toast.success(
-        value === "adopted"
-          ? "已记录「采纳」，后续召回将优先推荐这类参考"
-          : "已记录「无效」，连续未采纳的参考将提示复核"
-      );
-    } catch (error) {
-      toast.error(`反馈提交失败：${errMsg(error)}`);
-    }
-  }
 
   /** /compact：把当前对话压缩为一条摘要气泡。 */
   async function runCompact() {
@@ -1225,7 +1238,8 @@ export function NotebookAiInput({
           {sending && (
             <div className="flex items-center justify-between border-b border-slate-100 px-4 py-1.5 text-[11px] text-violet-600">
               <span className="flex items-center gap-1.5">
-                <Loader2 className="h-3 w-3 animate-spin" /> AI 正在流式写入单元…
+                <Loader2 className="h-3 w-3 animate-spin" />
+                {agenticStatus || "AI 正在流式写入单元…"}
               </span>
               <button
                 type="button"
@@ -1278,66 +1292,7 @@ export function NotebookAiInput({
                 )}
               </div>
             )}
-            {/* 采纳反馈条：本轮已注入参考内容时顺手标记采纳/无效，回流优化召回排序 */}
-            {feedbackTarget && !sending && (
-              <div className="mb-2 flex flex-wrap items-center gap-1.5 rounded-md border border-violet-100 bg-violet-50/70 px-2.5 py-1 text-[11px] text-violet-700">
-                <Bookmark className="h-3 w-3 shrink-0 text-violet-500" />
-                <span className="shrink-0">
-                  本轮参考 {feedbackTarget.usedReferences?.length ?? 0} 条
-                </span>
-                <span
-                  className="max-w-[240px] truncate text-violet-500"
-                  title={feedbackTarget.usedReferences
-                    ?.map((id) => `#${id} ${feedbackTitles[id] ?? ""}`.trim())
-                    .join("、")}
-                >
-                  {feedbackTarget.usedReferences
-                    ?.slice(0, 3)
-                    .map((id) => `#${id} ${feedbackTitles[id] ?? ""}`.trim())
-                    .join("、")}
-                </span>
-                {feedbackTarget.executionStatus && (
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[10px] ${
-                      feedbackTarget.executionStatus === "success"
-                        ? "bg-emerald-100 text-emerald-700"
-                        : "bg-rose-100 text-rose-700"
-                    }`}
-                  >
-                    代码{feedbackTarget.executionStatus === "success" ? "执行通过" : "执行失败"}
-                  </span>
-                )}
-                <div className="ml-auto flex items-center gap-1">
-                  <button
-                    type="button"
-                    title="标记本轮参考有效，后续优先召回"
-                    onClick={() => void handleFeedback("adopted")}
-                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-violet-700 transition-colors hover:bg-violet-100"
-                  >
-                    <ThumbsUp className="h-3 w-3" /> 采纳
-                  </button>
-                  <button
-                    type="button"
-                    title="标记本轮参考无效，连续未采纳将提示复核"
-                    onClick={() => void handleFeedback("rejected")}
-                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-500 transition-colors hover:bg-white hover:text-rose-600"
-                  >
-                    <ThumbsDown className="h-3 w-3" /> 无效
-                  </button>
-                  <button
-                    type="button"
-                    title="忽略本次反馈"
-                    onClick={() =>
-                      feedbackTarget.clientId &&
-                      setDismissedFeedback((current) => [...current, feedbackTarget.clientId!])
-                    }
-                    className="rounded p-0.5 text-slate-400 hover:text-slate-600"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              </div>
-            )}
+            {/* 采纳反馈已移至生成的单元格内（aiRound）：保持输入框简洁 */}
             {/* 富文本输入区：文字与内嵌附件芯片混排，支持粘贴截图 */}
             <div
               ref={editorRef}
@@ -1445,14 +1400,57 @@ export function NotebookAiInput({
                     >
                       <div className="mb-2 flex items-center justify-between px-1">
                         <span className="text-xs font-medium text-slate-700">历史参考内容</span>
-                        <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-500">
-                          <input
-                            type="checkbox"
-                            checked={autoRecall}
-                            onChange={(event) => onAutoRecallChange?.(event.target.checked)}
-                          />
-                          自动召回
-                        </label>
+                        <div className="flex items-center gap-2">
+                          <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-500">
+                            <input
+                              type="checkbox"
+                              checked={autoRecall && !agenticRecall}
+                              onChange={(event) => {
+                                const value = event.target.checked;
+                                onAutoRecallChange?.(value);
+                                if (value) onAgenticRecallChange?.(false);
+                              }}
+                            />
+                            自动召回
+                          </label>
+                          <label
+                            className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-500"
+                            title="Agentic：模型通过 search_references 工具自主多轮检索历史参考"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={agenticRecall}
+                              onChange={(event) => {
+                                const value = event.target.checked;
+                                onAgenticRecallChange?.(value);
+                                if (!value) onDictionaryKnowledgeChange?.(false);
+                              }}
+                            />
+                            自主检索
+                          </label>
+                          <label
+                            className={`flex items-center gap-1.5 text-[11px] ${
+                              agenticRecall
+                                ? "cursor-pointer text-slate-500"
+                                : "cursor-not-allowed text-slate-300"
+                            }`}
+                            title={
+                              agenticRecall
+                                ? "数据字典外挂为知识库：模型可自主检索相关表与字段结构"
+                                : "开启「自主检索」后可用"
+                            }
+                          >
+                            <input
+                              type="checkbox"
+                              checked={dictionaryKnowledge}
+                              disabled={!agenticRecall}
+                              onChange={(event) =>
+                                onDictionaryKnowledgeChange?.(event.target.checked)
+                              }
+                            />
+                            数据字典
+                          </label>
+                        </div>
                       </div>
                       <div className="relative">
                         <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />

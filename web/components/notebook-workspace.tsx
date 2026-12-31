@@ -45,6 +45,10 @@ import {
 } from "@/components/ui/select";
 import { useSession } from "@/lib/auth";
 import type { DataSourceOption } from "@/lib/data-sources";
+import {
+  importDictionaryTable,
+  listDictionaryDatabaseConfig,
+} from "@/lib/data-dictionary";
 import * as notebooksApi from "@/lib/notebooks";
 import {
   buildCellReference,
@@ -111,6 +115,8 @@ const AUTO_SAVE_IDLE_MS = 1_000;
 
 export default function NotebookWorkspace() {
   const { data: session, can } = useSession();
+  /** SQL 单元右键「添加到数据字典」需要 dataDictionary:create 权限，无权限时不打开右键菜单。 */
+  const canImportDictionary = can("action:dataDictionary:create");
   const user = session.user;
   const [tree, setTree] = React.useState<TreePayload>(DEFAULT_TREE);
   const [sharedNotebooks, setSharedNotebooks] = React.useState<SharedNotebook[]>([]);
@@ -136,6 +142,10 @@ export default function NotebookWorkspace() {
     index: number;
   } | null>(null);
   const [autoRecall, setAutoRecall] = React.useState(true);
+  /** Agentic 模式：模型自主多轮检索参考内容（与自动召回互斥，优先生效）。 */
+  const [agenticRecall, setAgenticRecall] = React.useState(false);
+  /** 数据字典外挂为 AI 知识库（依赖自主检索模式）。 */
+  const [dictionaryKnowledge, setDictionaryKnowledge] = React.useState(false);
   const referencedCellIdSet = React.useMemo(
     () => new Set(referencedCellIds),
     [referencedCellIds]
@@ -161,6 +171,8 @@ export default function NotebookWorkspace() {
   const [saveStatus, setSaveStatus] = React.useState<"saved" | "dirty" | "saving">("saved");
   const [kernels, setKernels] = React.useState<KernelOption[]>([]);
   const [dataSources, setDataSources] = React.useState<DataSourceOption[]>([]);
+  const [dictionaryDatabases, setDictionaryDatabases] = React.useState<string[]>([]);
+  const [importingDictionary, setImportingDictionary] = React.useState(false);
   const [runningId, setRunningId] = React.useState<string | null>(null);
   const [queuedIds, setQueuedIds] = React.useState<string[]>([]);
   const [versionsOpen, setVersionsOpen] = React.useState(false);
@@ -195,6 +207,8 @@ export default function NotebookWorkspace() {
   const [titleDraft, setTitleDraft] = React.useState("");
   const [toolbarExtrasOpen, setToolbarExtrasOpen] = React.useState(true);
   const [bottomDockTab, setBottomDockTab] = React.useState<BottomDockTab>("ai");
+  /** 底部面板（AI 输入 / 终端）隐藏开关；偏好持久化到 localStorage，全局生效。 */
+  const [bottomDockHidden, setBottomDockHidden] = React.useState(false);
   const [terminalSessions, setTerminalSessions] = React.useState<TerminalSession[]>([]);
   const [activeTerminalId, setActiveTerminalId] = React.useState(0);
   const terminalSeqRef = React.useRef(0);
@@ -452,6 +466,10 @@ export default function NotebookWorkspace() {
       .catch((error) => toast.error(errMsg(error)));
     notebooksApi.getKernels().then(setKernels).catch(() => setKernels([]));
     notebooksApi.getSqlDataSources().then(setDataSources).catch(() => setDataSources([]));
+    // SQL 单元右键「添加到数据字典」仅对白名单库生效；读取失败则不提供该菜单项。
+    listDictionaryDatabaseConfig()
+      .then((result) => setDictionaryDatabases(result.databases))
+      .catch(() => setDictionaryDatabases([]));
   }, []);
 
   React.useEffect(() => {
@@ -481,6 +499,17 @@ export default function NotebookWorkspace() {
   React.useEffect(() => {
     window.localStorage.setItem("deepnote.analysis.sidebarWidth", String(sidebarWidth));
   }, [sidebarWidth]);
+
+  // 挂载后恢复底部面板隐藏偏好（渲染期保持展开，避免服务端水合不一致）。
+  React.useEffect(() => {
+    try {
+      setBottomDockHidden(
+        window.localStorage.getItem("deepnote.bottomDock.hidden") === "1"
+      );
+    } catch {
+      // 隐私模式下读取失败时保持默认展开
+    }
+  }, []);
 
   // 切换笔记时关闭旧笔记的终端会话（终端工作目录绑定笔记所属项目）。
   React.useEffect(() => {
@@ -628,16 +657,23 @@ export default function NotebookWorkspace() {
     });
   }
 
-  async function createDir(parentId: number, name: string) {
-    if (!name.trim()) return;
+  /** 创建项目；返回是否成功，供新建项目弹窗决定关闭还是保留让用户改名。 */
+  async function createDir(
+    parentId: number,
+    name: string,
+    description = ""
+  ): Promise<boolean> {
+    if (!name.trim()) return false;
     try {
-      await notebooksApi.createDir(name.trim(), parentId);
+      await notebooksApi.createDir(name.trim(), parentId, description.trim());
       if (parentId) setExpandedDirs((previous) => new Set(previous).add(parentId));
       setActiveDirId(parentId);
       await refreshTree();
       toast.success("目录已创建");
+      return true;
     } catch (error) {
       toast.error(errMsg(error));
+      return false;
     }
   }
 
@@ -752,12 +788,16 @@ export default function NotebookWorkspace() {
 
   async function deleteNotebookItem(item: NotebookMeta) {
     if (
-      !(await confirm({
-        title: `删除笔记「${item.name}」？`,
-        description: "笔记将移入垃圾箱，10 天后自动清除。",
-        confirmText: "移入垃圾箱",
-        destructive: true,
-      }))
+      !(
+        await confirm({
+          title: `删除笔记「${item.name}」？`,
+          description:
+            "笔记将移入垃圾箱，10 天后自动清除。此操作不可直接撤销，需输入笔记名称确认。",
+          confirmText: "移入垃圾箱",
+          destructive: true,
+          confirmValue: item.name,
+        })
+      )
     )
       return;
     try {
@@ -791,6 +831,21 @@ export default function NotebookWorkspace() {
       ...current,
       cells: current.cells.map((cell) => (cell.id === id ? { ...cell, ...patch } : cell)),
     }));
+  }
+
+  /** 双击标签重命名：更新整个笔记中使用该标签的单元（标签为共享标识，改名保持分组语义）。 */
+  function renameTag(oldName: string, newName: string) {
+    let renamed = 0;
+    for (const cell of notebookRef.current?.cells ?? []) {
+      const tags = cell.tags ?? [];
+      if (!tags.includes(oldName)) continue;
+      const next = Array.from(
+        new Set(tags.map((item) => (item === oldName ? newName : item)))
+      );
+      patchCell(cell.id, { tags: next });
+      renamed += 1;
+    }
+    if (renamed > 0) toast.success(`标签已重命名为 #${newName}（${renamed} 个单元）`);
   }
 
   /** 从右侧「标签」面板快速跳转到指定单元并短暂高亮。 */
@@ -871,6 +926,44 @@ export default function NotebookWorkspace() {
       source: segment.type === "markdown" ? segment.text : segment.code,
       aiGenerated: true,
     }));
+    // 召回 / 引用内容来源标注：本轮注入了历史参考时，在首个 Markdown 段落末尾
+    // 追加 `???+ quote` 可折叠来源块，条目链接可跳转到原笔记片段并高亮对应单元。
+    const referenceDetails = event.referenceDetails ?? [];
+    if (referenceDetails.length > 0) {
+      const mdIndex = finalCells.findIndex((cell) => cell.language === "markdown");
+      if (mdIndex >= 0) {
+        const sourceLines = referenceDetails.map((ref) => {
+          const where = ref.notebookName
+            ? `笔记「${ref.notebookName}」${
+                ref.cellIndex ? `第 ${ref.cellIndex} 个单元` : ""
+              }`
+            : "原笔记已删除或无来源信息";
+          const link =
+            ref.notebookId && ref.cellId
+              ? `[${ref.title}](/workspace/analysis/?notebook=${ref.notebookId}&cell=${ref.cellId} "跳转到原笔记片段")`
+              : ref.title;
+          return `- ${link}（${ref.language || "markdown"}）← ${where}`;
+        });
+        const mdCell = finalCells[mdIndex];
+        mdCell.source = `${mdCell.source.replace(/\s*$/, "")}\n\n???+ quote "内容来源"\n    ${sourceLines.join(
+          "\n    "
+        )}\n`;
+      }
+    }
+    // AI 回合元信息挂到本轮首个单元：单元格内直接对注入的参考做采纳 / 无效反馈。
+    if (referenceDetails.length > 0 || (event.agentSteps ?? []).length > 0) {
+      finalCells[0] = {
+        ...finalCells[0],
+        aiRound: {
+          clientId: event.clientId ?? "",
+          references: referenceDetails.map((ref) => ({
+            id: ref.id,
+            title: ref.title,
+          })),
+          steps: event.agentSteps ?? [],
+        },
+      };
+    }
     flushSync(() => {
       mutate((current) => {
         const index = current.cells.findIndex((cell) => cell.id === id);
@@ -1055,7 +1148,13 @@ export default function NotebookWorkspace() {
 
     try {
       if (cell.language === "sql") {
-        const dataSourceId = cell.dataSourceId || current.defaultDataSourceId;
+        // 数据源解析顺序：单元数据源 → 笔记默认数据源 → 第一个 Impala 连接 →
+        // 第一个 Hive 连接（已启用连接中自动兜底，笔记默认未配置时开箱即用）。
+        const dataSourceId =
+          cell.dataSourceId ||
+          current.defaultDataSourceId ||
+          dataSources.find((source) => source.type === "impala")?.id ||
+          dataSources.find((source) => source.type === "hive")?.id;
         if (!dataSourceId) {
           toast.error("请先在笔记设置中选择 SQL 数据源，或为该单元选择数据源");
           return;
@@ -1163,6 +1262,43 @@ export default function NotebookWorkspace() {
     });
   }
 
+  /**
+   * SQL 单元右键「添加到数据字典」：按该单元（或笔记默认）的数据源，一键把 `库.表` 导入数据字典。
+   * 数据源解析与运行 SQL 一致；导入期间按钮 / 菜单防重入。
+   */
+  async function addToDictionary(cellId: string, qualifiedName: string) {
+    if (importingDictionary) return;
+    const dot = qualifiedName.indexOf(".");
+    const databaseName = qualifiedName.slice(0, dot);
+    const tableName = qualifiedName.slice(dot + 1);
+    const current = notebookRef.current;
+    const cell = current?.cells.find((item) => item.id === cellId);
+    // 与运行 SQL 相同的解析顺序：单元数据源 → 笔记默认数据源 → 第一个 Impala / Hive 连接兜底
+    const resolved =
+      cell?.dataSourceId ||
+      current?.defaultDataSourceId ||
+      dataSources.find((s) => s.type === "impala" || s.type === "hive")?.id;
+    if (!resolved) {
+      toast.error("请先在笔记设置中选择 SQL 数据源，再添加到数据字典");
+      return;
+    }
+    setImportingDictionary(true);
+    try {
+      const created = await importDictionaryTable({
+        data_source_id: resolved,
+        database_name: databaseName,
+        table_name: tableName,
+      });
+      toast.success(
+        `已添加到数据字典：${qualifiedName}（${created.fieldCount} 个字段、${created.partitionCount} 个分区）`
+      );
+    } catch (error) {
+      toast.error(errMsg(error));
+    } finally {
+      setImportingDictionary(false);
+    }
+  }
+
   function runCell(cellId: string) {
     if (!notebook) return;
     if (runningRef.current === cellId || runQueueRef.current.includes(cellId)) return;
@@ -1211,6 +1347,8 @@ export default function NotebookWorkspace() {
   function openAiAssistant(cell: NotebookCell) {
     // 切到 AI 标签、聚焦输入框；已引用时再次点击则取消引用，否则插入/更新引用芯片。
     setBottomDockTab("ai");
+    // 面板隐藏时唤起 AI 输入应自动恢复显示
+    setBottomDockHiddenPersisted(false);
     setFocusedCellId(cell.id);
     const token = (aiFocusSeqRef.current += 1);
     const index = notebook?.cells.findIndex((item) => item.id === cell.id) ?? -1;
@@ -1238,6 +1376,16 @@ export default function NotebookWorkspace() {
     setBottomDockTab(tab);
   }
 
+  /** 切换底部面板隐藏并持久化（显式写存储，避免与挂载恢复互相覆盖）。 */
+  function setBottomDockHiddenPersisted(hidden: boolean) {
+    setBottomDockHidden(hidden);
+    try {
+      window.localStorage.setItem("deepnote.bottomDock.hidden", hidden ? "1" : "0");
+    } catch {
+      // 存储不可用时仅本次会话生效
+    }
+  }
+
   function openNewTerminal() {
     terminalSeqRef.current += 1;
     const id = terminalSeqRef.current;
@@ -1247,6 +1395,8 @@ export default function NotebookWorkspace() {
     ]);
     setActiveTerminalId(id);
     setBottomDockTab("terminal");
+    // 面板隐藏时打开终端应自动恢复显示
+    setBottomDockHiddenPersisted(false);
   }
 
   function closeTerminal(id: number) {
@@ -1519,6 +1669,12 @@ export default function NotebookWorkspace() {
           onCloseLeft={closeTabsLeft}
           onCloseRight={closeTabsRight}
           onCloseOthers={closeTabsOthers}
+          onDelete={(id) => {
+            const meta = [...tree.notebooks, ...sharedNotebooks].find(
+              (item) => item.id === id
+            );
+            if (meta) void deleteNotebookItem(meta);
+          }}
         />
 
         {notebook ? (
@@ -1768,6 +1924,7 @@ export default function NotebookWorkspace() {
                         toc={false}
                         headingPrefix={headingPrefixForCell(cell.id)}
                         availableTags={cellTags}
+                        onRenameTag={renameTag}
                         flash={flashCellId === cell.id}
                         onChange={(patch) => patchCell(cell.id, patch)}
                         onInsert={insertCell}
@@ -1785,6 +1942,9 @@ export default function NotebookWorkspace() {
                           updateComment(cell.id, commentId, content)
                         }
                         onDeleteComment={(commentId) => deleteComment(cell.id, commentId)}
+                         dictionaryDatabases={dictionaryDatabases}
+                         dictionaryEnabled={canImportDictionary}
+                         onAddToDictionary={(name) => void addToDictionary(cell.id, name)}
                         />
                       </div>
                     ))}
@@ -1805,6 +1965,10 @@ export default function NotebookWorkspace() {
                       onAiStreamEvent={handleAiStreamEvent}
                       autoRecall={autoRecall}
                       onAutoRecallChange={setAutoRecall}
+                       agenticRecall={agenticRecall}
+                       onAgenticRecallChange={setAgenticRecall}
+                       dictionaryKnowledge={dictionaryKnowledge}
+                       onDictionaryKnowledgeChange={setDictionaryKnowledge}
                       notebookId={notebook.id}
                       executionSignal={aiExecutionSignal}
                       bare
@@ -1816,6 +1980,8 @@ export default function NotebookWorkspace() {
                   onNew={openNewTerminal}
                   onClose={closeTerminal}
                   onCloseAll={closeAllTerminals}
+                  hidden={bottomDockHidden}
+                  onHiddenChange={setBottomDockHiddenPersisted}
                 />
               </div>
               {(documentToc.length > 0 || cellTags.length > 0) && (

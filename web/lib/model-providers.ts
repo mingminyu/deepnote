@@ -2,8 +2,10 @@
 
 /**
  * 模型提供商配置的共享数据源。
- * 模型管理页写入 localStorage，数据分析的模型选择器读取同一份配置实现联动。
+ * 配置持久化在后端（按用户隔离，apiKey 加密落库）；模型管理页读写服务端，
+ * 并镜像到 localStorage 以保持跨组件 / storage 事件联动（迁移旧数据后回退读取）。
  */
+import { api } from "@/lib/api";
 
 export const MODEL_PROVIDERS_STORAGE_KEY = "deepnote.modelProviders";
 
@@ -77,12 +79,21 @@ export interface ConfiguredModel {
   providerKey: string;
 }
 
-/**
- * 汇总所有已配置提供商下的模型，供数据分析模型下拉使用。
- * 仅纳入模型 ID 非空的条目，ID 重复时以先出现者为准。
- */
-export function getConfiguredModels(): ConfiguredModel[] {
-  const providers = loadModelProviders();
+/** 读取服务端持久化的提供商配置（按用户隔离）。 */
+export function fetchModelProviders() {
+  return api<{ providers: ModelProvider[] }>(`/api/ai/model-providers`);
+}
+
+/** 整体替换服务端提供商配置（apiKey 服务端 Fernet 加密落库）。 */
+export function saveModelProviders(providers: ModelProvider[]) {
+  return api<{ providers: ModelProvider[] }>(`/api/ai/model-providers`, {
+    method: "PUT",
+    body: JSON.stringify({ providers }),
+  });
+}
+
+/** 汇总指定提供商列表下的模型（同 getConfiguredModels，但数据来源由调用方决定）。 */
+export function getConfiguredModelsFrom(providers: ModelProvider[]): ConfiguredModel[] {
   const seen = new Set<string>();
   const result: ConfiguredModel[] = [];
   for (const provider of providers) {
@@ -106,4 +117,12 @@ export function getConfiguredModels(): ConfiguredModel[] {
     }
   }
   return result;
+}
+
+/**
+ * 汇总所有已配置提供商下的模型，供数据分析模型下拉使用。
+ * 仅纳入模型 ID 非空的条目，ID 重复时以先出现者为准。
+ */
+export function getConfiguredModels(): ConfiguredModel[] {
+  return getConfiguredModelsFrom(loadModelProviders());
 }

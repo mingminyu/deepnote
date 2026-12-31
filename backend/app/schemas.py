@@ -85,6 +85,7 @@ class DataSourceShareUpdate(BaseModel):
 # --------------------------------------------------------------------------- #
 class AnalysisDirCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
+    description: str = Field(default="", max_length=500)
     parent_id: int = 0
 
 
@@ -92,6 +93,8 @@ class AnalysisDirUpdate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     parent_id: int = 0
     sort_order: Optional[int] = None
+    # None keeps the stored description (rename / move must not wipe it).
+    description: Optional[str] = Field(default=None, max_length=500)
 
 
 class AnalysisNotebookCreate(BaseModel):
@@ -190,6 +193,10 @@ class DictionaryFieldPatch(BaseModel):
 class DictionaryPartitionInput(BaseModel):
     partition_name: str = Field(min_length=1, max_length=512)
     row_count: int | None = None
+
+
+class DictionaryCategoryReorder(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=200)
 
 
 class DictionaryTableInput(BaseModel):
@@ -444,3 +451,18 @@ class ShowPartitionsRequest(BaseModel):
 
 class RefreshPartitionsRequest(BaseModel):
     data_source_id: int
+
+
+# Replace the whole allow-list of databases eligible for the SQL-cell
+# "添加到数据字典" shortcut (maintained in the data dictionary UI).
+class DictionaryDatabaseConfigUpdate(BaseModel):
+    databases: list[str] = Field(default_factory=list, max_length=200)
+
+
+# Import a warehouse table straight into the dictionary (DESCRIBE + SHOW
+# PARTITIONS executed server-side); used by the SQL cell context menu.
+class DictionaryTableImport(BaseModel):
+    data_source_id: int
+    database_name: str = Field(min_length=1, max_length=128)
+    table_name: str = Field(min_length=1, max_length=128)
+    category: str = Field(default="", max_length=255)

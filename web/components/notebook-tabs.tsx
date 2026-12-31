@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { FileCode2, MoreHorizontal, Pin, PinOff, X } from "lucide-react";
+import { FileCode2, MoreHorizontal, Pin, PinOff, Trash2, X } from "lucide-react";
 
 import {
   DropdownMenu,
@@ -26,6 +26,8 @@ interface NotebookTabsProps {
   onCloseLeft: (id: number) => void;
   onCloseRight: (id: number) => void;
   onCloseOthers: (id: number) => void;
+  /** 删除标签对应的笔记（移入垃圾箱，带确认）。 */
+  onDelete: (id: number) => void;
 }
 
 /**
@@ -42,6 +44,7 @@ export function NotebookTabs({
   onCloseLeft,
   onCloseRight,
   onCloseOthers,
+  onDelete,
 }: NotebookTabsProps) {
   const [menuFor, setMenuFor] = React.useState<number | null>(null);
 
@@ -126,21 +129,31 @@ export function NotebookTabs({
               </DropdownMenuItem>
               <DropdownMenuItem
                 disabled={!leftClosable}
+                inset
                 onSelect={() => onCloseLeft(tab.id)}
               >
                 关闭左侧
               </DropdownMenuItem>
               <DropdownMenuItem
                 disabled={!rightClosable}
+                inset
                 onSelect={() => onCloseRight(tab.id)}
               >
                 关闭右侧
               </DropdownMenuItem>
               <DropdownMenuItem
                 disabled={!othersClosable}
+                inset
                 onSelect={() => onCloseOthers(tab.id)}
               >
                 关闭其他
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                className="text-rose-600 focus:text-rose-600"
+                onSelect={() => onDelete(tab.id)}
+              >
+                <Trash2 className="h-3.5 w-3.5" /> 删除
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>

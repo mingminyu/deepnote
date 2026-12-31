@@ -39,6 +39,8 @@ export interface ReferenceMeta {
   categories: { name: string; count: number }[];
   embeddingAvailable: boolean;
   embeddingModel: string;
+  /** 向量未启用时的原因（缺依赖 / 缺模型文件 / 加载失败），启用时为空串。 */
+  embeddingUnavailableReason?: string;
   feedbackSummary?: {
     totalFeedback: number;
     needsReviewCount: number;

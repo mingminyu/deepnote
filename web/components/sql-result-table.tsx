@@ -40,7 +40,9 @@ import {
   EyeOff,
   Filter,
   GripVertical,
+  Info,
   Scan,
+  Search,
   X,
 } from "lucide-react";
 
@@ -62,6 +64,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import {
+  getDictionaryCompletionTables,
+  loadDictionaryCompletion,
+  resolveSqlColumnComments,
+} from "@/lib/data-dictionary";
 import type { SqlResult } from "@/lib/notebooks";
 
 type CellValue = string | number | boolean | null;
@@ -127,12 +134,15 @@ function SortableHeader({
   table,
   kind,
   distinct,
+  comment,
 }: {
   id: string;
   label: string;
   table: ReturnType<typeof useReactTable<DataRow>>;
   kind: ColumnKind;
   distinct: DistinctValue[];
+  /** 数据字典中该字段的注释（SQL 涉及已登记表且有注释时提供），悬停表头展示。 */
+  comment?: string;
 }) {
   const column = table.getColumn(id);
   const [mode, setMode] = React.useState<"menu" | "filter">("menu");
@@ -165,6 +175,7 @@ function SortableHeader({
   return (
     <th
       ref={setNodeRef}
+      title={comment ? `${label}：${comment}` : undefined}
       style={{
         transform: CSS.Transform.toString(transform),
         transition,
@@ -184,9 +195,12 @@ function SortableHeader({
         >
           <GripVertical className="h-3.5 w-3.5" />
         </button>
-        <span className="select-none" title={label}>
+        <span className="select-none" title={comment ? `${label}：${comment}` : label}>
           {label}
         </span>
+        {comment && (
+          <Info className="h-3 w-3 shrink-0 text-slate-300" />
+        )}
         {sorted && (
           <span className="text-emerald-600">
             {sorted === "asc" ? (
@@ -335,9 +349,34 @@ function SortableHeader({
 /**
  * SQL SELECT 结果表：TanStack Table + dnd kit。
  * 列头可拖拽排序；每列「更多」菜单支持升序 / 降序 / 该列专属筛选 / 隐藏；
- * 隐藏列直接从表格移除（重新执行查询可恢复）；行首 Scan 图标点击弹窗展示整行数据。
+ * 隐藏列直接从表格移除（重新执行查询可恢复）；行首 Scan 图标点击弹窗展示整行数据
+ * （标题固定、仅字段列表滚动，使用细滚动条）。
  */
-export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSize: number }) {
+export function SqlResultTable({
+  result,
+  fontSize,
+  sql,
+}: {
+  result: SqlResult;
+  fontSize: number;
+  /** 产生结果的 SQL 文本：用于按 FROM / JOIN 匹配数据字典字段注释。 */
+  sql?: string;
+}) {
+  // 数据字典元数据（共享缓存）：加载完成后据此为表头补充字段注释。
+  const [dictTables, setDictTables] = React.useState(() =>
+    getDictionaryCompletionTables()
+  );
+  React.useEffect(() => {
+    let active = true;
+    loadDictionaryCompletion()
+      .then((tables) => {
+        if (active) setDictTables(tables);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const columnIds = React.useMemo(
     () => result.columns.map((_, index) => `col_${index}`),
     [result.columns]
@@ -348,6 +387,23 @@ export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSi
   const [columnVisibility, setColumnVisibility] = React.useState<VisibilityState>({});
   const [columnOrder, setColumnOrder] = React.useState<string[]>(columnIds);
   const [detailRow, setDetailRow] = React.useState<DataRow | null>(null);
+  // 行数据弹窗：字段搜索 + 分页（每次打开新行时重置）。
+  const [fieldSearch, setFieldSearch] = React.useState("");
+  const [fieldPage, setFieldPage] = React.useState(1);
+  const [fieldPageSize, setFieldPageSize] = React.useState(10);
+
+  // 打开新的行数据弹窗时清空搜索并回到第 1 页。
+  React.useEffect(() => {
+    if (detailRow) {
+      setFieldSearch("");
+      setFieldPage(1);
+    }
+  }, [detailRow]);
+
+  // 搜索或每页条数变化时回到第 1 页。
+  React.useEffect(() => {
+    setFieldPage(1);
+  }, [fieldSearch, fieldPageSize]);
 
   const data = React.useMemo<DataRow[]>(
     () => result.rows.map((values, index) => ({ key: index, values })),
@@ -422,6 +478,33 @@ export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSi
   const pageSize = table.getState().pagination.pageSize;
   const filteredCount = table.getFilteredRowModel().rows.length;
 
+  // 结果列 → 数据字典字段注释：按 SQL 的 FROM / JOIN 匹配已登记表。
+  const columnComments = React.useMemo(() => {
+    if (!sql) return {} as Record<string, string>;
+    return resolveSqlColumnComments(sql, dictTables);
+  }, [sql, dictTables]);
+
+  // 行数据弹窗的字段列表：按字段名 / 注释 / 值过滤（大小写不敏感）；NULL 行用「NULL」文本参与匹配。
+  const detailFields = React.useMemo(() => {
+    if (!detailRow) return [];
+    const query = fieldSearch.trim().toLowerCase();
+    return result.columns.map((name, index) => ({
+      index,
+      name,
+      value: cellText(detailRow.values[index] ?? null),
+      comment: columnComments[name.toLowerCase()] || "",
+    }))
+      .filter(
+        (field) =>
+          !query ||
+          field.name.toLowerCase().includes(query) ||
+          field.comment.toLowerCase().includes(query) ||
+          field.value.toLowerCase().includes(query)
+      );
+  }, [detailRow, result.columns, fieldSearch, columnComments]);
+  const fieldTotalPages = Math.max(1, Math.ceil(detailFields.length / fieldPageSize));
+  const currentFieldPage = Math.min(fieldPage, fieldTotalPages);
+
   return (
     <div className="mt-2">
       {columnFilters.length > 0 && (
@@ -448,11 +531,15 @@ export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSi
                   </th>
                   {visibleHeaders.map((header) => {
                     const index = Number(header.column.id.replace("col_", ""));
+                    const label = String(header.column.columnDef.header);
                     return (
                       <SortableHeader
                         key={header.id}
                         id={header.column.id}
-                        label={String(header.column.columnDef.header)}
+                        label={label}
+                        comment={
+                          columnComments[label.toLowerCase()] || undefined
+                        }
                         table={table}
                         kind={kinds[index] ?? "str"}
                         distinct={distinctByColumn.get(header.column.id) ?? []}
@@ -554,20 +641,104 @@ export function SqlResultTable({ result, fontSize }: { result: SqlResult; fontSi
       </div>
 
       <Dialog open={!!detailRow} onOpenChange={(open) => !open && setDetailRow(null)}>
-        <DialogContent className="max-h-[80vh] max-w-lg overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>行数据</DialogTitle>
-            <DialogDescription>第 {(detailRow?.key ?? 0) + 1} 行的全部字段</DialogDescription>
+        {/* 加宽至 4xl；标题 / 搜索 / 分页栏固定，仅字段列表滚动（细滚动条） */}
+        <DialogContent className="flex max-h-[85vh] w-[calc(100vw-2rem)] flex-col gap-0 p-0 sm:max-w-4xl">
+          {/* 标题在左、字段搜索在右（同一行） */}
+          <DialogHeader className="flex-row items-center justify-between gap-3 space-y-0 px-6 pb-3 pr-12 pt-6">
+            <div className="space-y-1.5">
+              <DialogTitle>行数据</DialogTitle>
+              <DialogDescription>第 {(detailRow?.key ?? 0) + 1} 行的全部字段</DialogDescription>
+            </div>
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <Input
+                value={fieldSearch}
+                onChange={(event) => setFieldSearch(event.target.value)}
+                placeholder="搜索字段名 / 注释或值"
+                className="h-8 w-56 pl-7 text-xs"
+              />
+            </div>
           </DialogHeader>
-          <div className="divide-y divide-slate-100 rounded border border-slate-200">
-            {result.columns.map((name, index) => (
-              <div key={index} className="grid grid-cols-[minmax(0,40%)_1fr] gap-2 px-3 py-2 text-xs">
-                <span className="break-words font-medium text-slate-500">{name}</span>
-                <span className="break-all text-slate-800">
-                  {detailRow ? cellText(detailRow.values[index]) : ""}
-                </span>
-              </div>
-            ))}
+          <div className="nb-scrollbar-thin min-h-0 flex-1 overflow-y-auto px-6 py-4">
+            <div className="divide-y divide-slate-100 rounded border border-slate-200">
+              {detailFields.length === 0 ? (
+                <div className="px-3 py-6 text-center text-xs text-slate-400">
+                  {fieldSearch.trim() ? "无匹配字段" : "该行没有字段"}
+                </div>
+              ) : (
+                detailFields
+                  .slice((currentFieldPage - 1) * fieldPageSize, currentFieldPage * fieldPageSize)
+                  .map((field) => {
+                    const comment =
+                      columnComments[field.name.toLowerCase()] || undefined;
+                    return (
+                      <div
+                        key={field.index}
+                        className="grid grid-cols-[minmax(0,32%)_1fr] gap-2 px-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="break-words font-medium text-slate-500">
+                            {field.name}
+                          </div>
+                          {comment && (
+                            <div
+                              className="mt-0.5 break-words text-[10px] leading-4 text-slate-400"
+                              title={comment}
+                            >
+                              {comment}
+                            </div>
+                          )}
+                        </div>
+                        <span className="break-all text-slate-800">{field.value}</span>
+                      </div>
+                    );
+                  })
+              )}
+            </div>
+          </div>
+          {/* 底部分页栏：每页条数 + 共 N 个字段 · 第 X/Y 页（左），上 / 下页（右） */}
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-100 px-6 py-3 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span>每页</span>
+              <select
+                value={fieldPageSize}
+                onChange={(event) => setFieldPageSize(Number(event.target.value))}
+                className="h-7 rounded border border-slate-200 bg-white px-1 text-xs"
+              >
+                {[10, 20, 50].map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+              </select>
+              <span>条</span>
+              <span className="ml-3">
+                共 {detailFields.length} 个字段 · 第 {currentFieldPage}/{fieldTotalPages} 页
+                {fieldSearch.trim() ? "（已过滤）" : ""}
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 w-7 p-0"
+                disabled={currentFieldPage <= 1}
+                onClick={() => setFieldPage(currentFieldPage - 1)}
+                title="上一页"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 w-7 p-0"
+                disabled={currentFieldPage >= fieldTotalPages}
+                onClick={() => setFieldPage(currentFieldPage + 1)}
+                title="下一页"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
         </DialogContent>
       </Dialog>

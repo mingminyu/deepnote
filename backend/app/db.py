@@ -154,6 +154,16 @@ CREATE TABLE IF NOT EXISTS data_dictionary_categories (
     created_at    TEXT NOT NULL
 );
 
+-- Databases eligible for the SQL-cell "添加到数据字典" shortcut. Maintained in
+-- the data dictionary UI; seeded once on first creation (see init_db).
+CREATE TABLE IF NOT EXISTS data_dictionary_databases (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
 -- Feature store: one row per feature definition. `sql_text` returns cust_no,
 -- dt and a value column; `value_column` picks which output column becomes
 -- feature_value when the label table is written back to the warehouse.
@@ -325,6 +335,7 @@ CREATE TABLE IF NOT EXISTS analysis_dirs (
     owner_id    INTEGER NOT NULL,
     parent_id   INTEGER NOT NULL DEFAULT 0,
     name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
     sort_order  INTEGER NOT NULL DEFAULT 0,
     archived    INTEGER NOT NULL DEFAULT 0,
     pinned      INTEGER NOT NULL DEFAULT 0,
@@ -444,6 +455,29 @@ CREATE TABLE IF NOT EXISTS model_references (
     deleted_at         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_model_references_owner ON model_references(owner_id, deleted_at);
+
+-- Per-user model provider configuration from "AI模型 → 模型管理". Persisted
+-- server-side (previously browser localStorage only) so the config survives
+-- cache clears and device changes; apiKey is Fernet-encrypted at rest.
+CREATE TABLE IF NOT EXISTS ai_model_providers (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id     INTEGER NOT NULL,
+    provider_key TEXT NOT NULL,
+    kind         TEXT NOT NULL DEFAULT 'custom',
+    name         TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'configured',
+    vendor_key   TEXT NOT NULL DEFAULT '',
+    provider_id  TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    protocol     TEXT NOT NULL DEFAULT 'openai-chat',
+    api_base_url TEXT NOT NULL DEFAULT '',
+    api_key_enc  TEXT NOT NULL DEFAULT '',
+    models       TEXT NOT NULL DEFAULT '[]',
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    UNIQUE (owner_id, provider_key)
+);
 CREATE INDEX IF NOT EXISTS idx_model_references_default ON model_references(owner_id, is_default, deleted_at);
 
 -- trigram tokenizer handles Chinese substrings without an external segmenter.
@@ -569,9 +603,31 @@ def _table_sql(name: str) -> str:
     return SCHEMA[start:end].replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1)
 
 
+# Seeded into data_dictionary_databases the first time the table is created
+# only — clearing the list in the UI is never undone by a restart.
+DICTIONARY_DEFAULT_DATABASES = ("haier_afterloan_dev", "haier_model", "haier_report")
+
+
 def init_db() -> None:
     with connect() as conn:
+        had_dictionary_databases = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'data_dictionary_databases'"
+            ).fetchone()
+            is not None
+        )
         conn.executescript(SCHEMA)
+        if not had_dictionary_databases:
+            ts = now_iso()
+            conn.executemany(
+                "INSERT OR IGNORE INTO data_dictionary_databases "
+                "(name, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                [
+                    (name, index, ts, ts)
+                    for index, name in enumerate(DICTIONARY_DEFAULT_DATABASES)
+                ],
+            )
 
         # Existing databases created before account avatars need the column.
         user_columns = {
@@ -725,6 +781,18 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE analysis_dirs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
             )
+        if "description" not in dir_columns:
+            conn.execute(
+                "ALTER TABLE analysis_dirs "
+                "ADD COLUMN description TEXT NOT NULL DEFAULT ''"
+            )
+
+        # Impala SHOW PARTITIONS ends with a "Total" summary row; older parser
+        # versions stored it as a fake partition. Purge leftovers (exact name —
+        # real partition specs always contain "=").
+        conn.execute(
+            "DELETE FROM data_dictionary_partitions WHERE partition_name = 'Total'"
+        )
         nb_columns = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(analysis_notebooks)").fetchall()

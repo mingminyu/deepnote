@@ -22,6 +22,7 @@ MAX_LENGTH = 512
 _lock = threading.Lock()
 _state: tuple[Any, Any, list[str], list[str]] | None = None
 _failed = False
+_load_error = ""
 
 
 def _configure_tokenizer(tok: Any) -> Any:
@@ -37,7 +38,7 @@ def _configure_tokenizer(tok: Any) -> Any:
 
 
 def _load() -> tuple[Any, Any, list[str], list[str]] | None:
-    global _state, _failed
+    global _state, _failed, _load_error
     if _state is not None:
         return _state
     if _failed:
@@ -56,6 +57,7 @@ def _load() -> tuple[Any, Any, list[str], list[str]] | None:
             tokenizer_path = MODEL_DIR / "tokenizer.json"
             if not model_path.is_file() or not tokenizer_path.is_file():
                 _failed = True
+                _load_error = "缺少模型文件"
                 return None
             tok = _configure_tokenizer(Tokenizer.from_file(str(tokenizer_path)))
             sess = ort.InferenceSession(
@@ -65,14 +67,43 @@ def _load() -> tuple[Any, Any, list[str], list[str]] | None:
             output_names = [item.name for item in sess.get_outputs()]
             _state = (tok, sess, input_names, output_names)
             return _state
-        except Exception:
+        except Exception as exc:
             _failed = True
+            _load_error = str(exc) or exc.__class__.__name__
             return None
 
 
 def is_available() -> bool:
     """True only when the local model loaded successfully."""
     return _load() is not None
+
+
+def availability_reason() -> str:
+    """Human-readable reason why is_available() is False ('' when available).
+
+    Distinguishes missing optional packages, missing model files and load
+    failures so the UI can show an actionable hint instead of a bare
+    「向量未启用」.
+    """
+    if _state is not None:
+        return ""
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        return "缺少依赖 numpy"
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        return "缺少依赖 onnxruntime"
+    try:
+        from tokenizers import Tokenizer  # noqa: F401
+    except ImportError:
+        return "缺少依赖 tokenizers"
+    if not (MODEL_DIR / "model_quantized.onnx").is_file():
+        return "缺少模型文件 model_quantized.onnx"
+    if not (MODEL_DIR / "tokenizer.json").is_file():
+        return "缺少模型文件 tokenizer.json"
+    return f"模型加载失败：{_load_error}" if _failed else ""
 
 
 def embed(texts: list[str]) -> list[bytes] | None:
@@ -112,10 +143,26 @@ def embed(texts: list[str]) -> list[bytes] | None:
         return None
 
 
-def rank_by_query(query: str, rows: list[tuple[int, bytes]], top_n: int = 20) -> list[int]:
-    """Rank ``[(reference_id, embedding_blob)]`` by cosine similarity."""
+# 召回的相似度下限：BGE small zh 对同领域中文文本的"背景"余弦偏高，
+# 不设阈值时小参考库会对任意查询全部召回（实测：相关查询 ≥0.79，无关任务 ≤0.52）。
+RECALL_MIN_SIMILARITY = 0.55
+
+
+def rank_by_query(
+    query: str,
+    rows: list[tuple[int, bytes]],
+    top_n: int = 20,
+    min_score: float | None = None,
+) -> list[tuple[int, float]]:
+    """Rank ``[(reference_id, embedding_blob)]`` by cosine similarity.
+
+    Returns ``[(reference_id, cosine)]`` sorted by score, dropping candidates
+    below ``min_score`` (defaults to :data:`RECALL_MIN_SIMILARITY`) — without a
+    floor a small library recalls everything for any query.
+    """
     if not rows or not query.strip():
         return []
+    floor = RECALL_MIN_SIMILARITY if min_score is None else min_score
     blobs = embed([query])
     if not blobs:
         return []
@@ -130,8 +177,10 @@ def rank_by_query(query: str, rows: list[tuple[int, bytes]], top_n: int = 20) ->
             vec = np.frombuffer(blob, dtype=np.float32)
             if vec.shape != q.shape:
                 continue
-            candidates.append((ref_id, float(vec @ q)))
+            score = float(vec @ q)
+            if score >= floor:
+                candidates.append((ref_id, score))
         candidates.sort(key=lambda item: item[1], reverse=True)
-        return [ref_id for ref_id, _ in candidates[:top_n]]
+        return candidates[:top_n]
     except Exception:
         return []

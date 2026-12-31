@@ -552,10 +552,11 @@ export function NotebookTemplateManager() {
                   </span>
                 </div>
               </div>
-              <div className="flex items-center gap-1.5 border-t border-slate-100 bg-slate-50/60 px-2.5 py-1.5">
+              {/* 底部操作栏 px-3 与正文 p-3 对齐，使「删除」右边缘与右上「引用次数」徽标对齐；主按钮 flex-1 撑满，不留空白 */}
+              <div className="flex items-center gap-1.5 border-t border-slate-100 bg-slate-50/60 px-3 py-1.5">
                 <Button
                   size="sm"
-                  className="h-6 w-[60%] rounded bg-emerald-700 text-[11px] font-medium shadow-sm hover:bg-emerald-800 [&_svg]:size-3"
+                  className="h-6 flex-1 rounded bg-emerald-700 text-[11px] font-medium shadow-sm hover:bg-emerald-800 [&_svg]:size-3"
                   disabled={!can("action:notebookTemplates:view")}
                   onClick={() => openUse(item)}
                 >

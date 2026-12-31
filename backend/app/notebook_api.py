@@ -518,7 +518,8 @@ def analysis_notebook_tree(
     with connect() as conn:
         _purge_expired_trash(conn)
         dirs = conn.execute(
-            "SELECT id, parent_id, name, sort_order, archived, pinned FROM analysis_dirs "
+            "SELECT id, parent_id, name, description, sort_order, archived, pinned "
+            "FROM analysis_dirs "
             "WHERE owner_id = ? AND deleted_at IS NULL "
             "ORDER BY parent_id, sort_order, id",
             (user["id"],),
@@ -535,6 +536,7 @@ def analysis_notebook_tree(
                 "id": row["id"],
                 "parentId": row["parent_id"],
                 "name": row["name"],
+                "description": row["description"],
                 "sortOrder": row["sort_order"],
                 "archived": bool(row["archived"]),
                 "pinned": bool(row["pinned"]),
@@ -1425,6 +1427,7 @@ def create_analysis_dir(
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="项目名称不能为空")
+    description = body.description.strip()
     # Projects are always created at the root. Nested layouts can still arise
     # from moving existing projects, but creation itself is root-only.
     parent_id = 0
@@ -1435,12 +1438,13 @@ def create_analysis_dir(
         ts = now_iso()
         cursor = conn.execute(
             "INSERT INTO analysis_dirs "
-            "(owner_id, parent_id, name, sort_order, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(owner_id, parent_id, name, description, sort_order, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 user["id"],
                 parent_id,
                 unique,
+                description,
                 _next_sort(conn, "analysis_dirs", user["id"], "parent_id", parent_id),
                 ts,
                 ts,
@@ -1453,6 +1457,7 @@ def create_analysis_dir(
         "id": row["id"],
         "parentId": row["parent_id"],
         "name": row["name"],
+        "description": row["description"],
         "sortOrder": row["sort_order"],
         "archived": bool(row["archived"]),
         "pinned": bool(row["pinned"]),
@@ -1484,11 +1489,27 @@ def update_analysis_dir(
             dir_id,
         )
         sort_order = row["sort_order"] if body.sort_order is None else body.sort_order
-        conn.execute(
-            "UPDATE analysis_dirs SET name = ?, parent_id = ?, sort_order = ?, "
-            "updated_at = ? WHERE id = ?",
-            (unique, body.parent_id, sort_order, now_iso(), dir_id),
-        )
+        # Only touch the description when the caller sent one, so rename / move
+        # requests (which omit it) keep the stored value.
+        if body.description is None:
+            conn.execute(
+                "UPDATE analysis_dirs SET name = ?, parent_id = ?, sort_order = ?, "
+                "updated_at = ? WHERE id = ?",
+                (unique, body.parent_id, sort_order, now_iso(), dir_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE analysis_dirs SET name = ?, description = ?, parent_id = ?, "
+                "sort_order = ?, updated_at = ? WHERE id = ?",
+                (
+                    unique,
+                    body.description.strip(),
+                    body.parent_id,
+                    sort_order,
+                    now_iso(),
+                    dir_id,
+                ),
+            )
         updated = conn.execute(
             "SELECT * FROM analysis_dirs WHERE id = ?", (dir_id,)
         ).fetchone()
@@ -1496,6 +1517,7 @@ def update_analysis_dir(
         "id": updated["id"],
         "parentId": updated["parent_id"],
         "name": updated["name"],
+        "description": updated["description"],
         "sortOrder": updated["sort_order"],
         "archived": bool(updated["archived"]),
         "pinned": bool(updated["pinned"]),

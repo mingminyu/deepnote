@@ -29,6 +29,7 @@ import {
   TriangleAlert,
   Zap,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 
 import {
   ADMONITION_TYPES,
@@ -233,12 +234,24 @@ function InlineNodes({
             return <ins key={key} {...props}><InlineNodes nodes={node.children} footnotePrefix={footnotePrefix} /></ins>;
           case "code":
             return <code key={key} className={`zm-inline-code${props.className ? ` ${props.className}` : ""}`} {...props}>{node.value}</code>;
-          case "link":
+          case "link": {
+            // 站内链接（以 / 开头）同页打开，由 ZensicalMarkdown 根节点拦截后走客户端路由；
+            // 外部链接保持新标签页。
+            const href = node.href ?? "";
+            const internal = href.startsWith("/") && !href.startsWith("//");
             return (
-              <a key={key} href={node.href} title={node.title} target={node.attrs?.target ?? "_blank"} rel="noopener noreferrer" {...props}>
+              <a
+                key={key}
+                href={href}
+                title={node.title}
+                target={node.attrs?.target ?? (internal ? undefined : "_blank")}
+                rel="noopener noreferrer"
+                {...props}
+              >
                 <InlineNodes nodes={node.children} footnotePrefix={footnotePrefix} />
               </a>
             );
+          }
           case "image":
             return <img key={key} src={node.src} alt={node.alt} title={node.title} loading="lazy" {...props} />;
           case "math":
@@ -707,6 +720,31 @@ export function ZensicalMarkdown({
   const footnotePrefix = headingPrefix ?? `zm-${reactId}`;
   const bodyRef = React.useRef<HTMLDivElement>(null);
   const [tocHovered, setTocHovered] = React.useState(false);
+  const router = useRouter();
+
+  /** 站内链接（以 / 开头）走客户端路由，避免整页刷新；修饰键 / 外部链接走原生行为。 */
+  const handleInternalLinkClick = React.useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey ||
+        event.button !== 0
+      ) {
+        return;
+      }
+      const anchor = (event.target as HTMLElement).closest("a");
+      if (!anchor) return;
+      const href = anchor.getAttribute("href") ?? "";
+      if (!href || !href.startsWith("/") || href.startsWith("//")) return;
+      if (anchor.getAttribute("target") === "_blank") return;
+      event.preventDefault();
+      event.stopPropagation();
+      router.push(href);
+    },
+    [router]
+  );
   const parsed = React.useMemo(() => parseZensical(source), [source]);
   const { headingIds, entries } = React.useMemo(
     () => collectHeadings(parsed.blocks, footnotePrefix),
@@ -736,6 +774,7 @@ export function ZensicalMarkdown({
     <HeadingIdContext.Provider value={headingIds}>
       <div
         className={`zm-doc${withToc ? " zm-doc-with-toc" : ""}${withToc && tocHovered ? " zm-toc-visible" : ""}`}
+        onClickCapture={handleInternalLinkClick}
         onMouseMove={withToc ? () => setTocHovered(true) : undefined}
         onMouseLeave={withToc ? () => setTocHovered(false) : undefined}
       >

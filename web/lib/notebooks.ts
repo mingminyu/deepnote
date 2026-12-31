@@ -10,6 +10,8 @@ export interface AnalysisDir {
   id: number;
   parentId: number;
   name: string;
+  /** 项目描述（选填，≤500 字符），悬停项目名时展示，并参与侧栏搜索。 */
+  description: string;
   sortOrder: number;
   archived: boolean;
   pinned: boolean;
@@ -83,6 +85,8 @@ export interface SqlResult {
   elapsed_ms: number;
   finished_at: string;
   explain_ok: boolean;
+  /** 请求了预检但语句非 SELECT / WITH（SHOW / DESCRIBE 等）而跳过；此时 explain_ok 为 false。 */
+  explain_skipped?: boolean;
   retries: number;
   error: { stage: string; message: string } | null;
 }
@@ -105,6 +109,20 @@ export interface NotebookCell {
   tags?: string[];
   /** AI 生成的单元（含 AI 解读的 Markdown 单元、生成的 Python / SQL 单元），头部显示 AI 标识。 */
   aiGenerated?: boolean;
+  /** AI 回合元信息：生成该单元的对话轮次（clientId）与注入的参考，用于单元内采纳反馈。 */
+  aiRound?: {
+    clientId: string;
+    references: { id: number; title: string }[];
+    feedback?: "adopted" | "rejected";
+    /** Agentic 检索过程（Thought / Action / Observation 摘要），供「查看思考与决策」弹窗展示。 */
+    steps?: {
+      step: number;
+      tool?: string;
+      thought: string;
+      query: string;
+      found: string[];
+    }[];
+  } | null;
   /** 媒体单元：媒体元素类型（默认自动识别）。 */
   mediaKind?: MediaKind;
   /** 媒体单元：来源方式（本地上传 / 外部 URL）。 */
@@ -472,10 +490,10 @@ export function saveNotebook(id: number, payload: NotebookSavePayload) {
   });
 }
 
-export function createDir(name: string, parentId = 0) {
+export function createDir(name: string, parentId = 0, description = "") {
   return api<AnalysisDir>("/api/notebooks/dirs", {
     method: "POST",
-    body: JSON.stringify({ name, parent_id: parentId }),
+    body: JSON.stringify({ name, parent_id: parentId, description }),
   });
 }
 

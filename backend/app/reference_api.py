@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .api import require
 from .db import connect, now_iso
-from .embedding import EMBEDDING_MODEL_ID, embed, is_available, rank_by_query
+from .embedding import EMBEDDING_MODEL_ID, availability_reason, embed, is_available, rank_by_query
 
 router = APIRouter()
 
@@ -267,14 +267,24 @@ def _fts_candidates(conn: sqlite3.Connection, owner_id: int, query: str, top_n: 
 def recall_candidates(
     conn: sqlite3.Connection, owner_id: int, query: str, top_n: int = 12
 ) -> list[int]:
-    """Hybrid semantic + keyword candidate recall, ordered by reciprocal rank."""
+    """Hybrid semantic + keyword candidate recall, ordered by reciprocal rank.
+
+    The vector path drops candidates below ``RECALL_MIN_SIMILARITY`` so a small
+    library does not recall everything for any query; FTS trigram hits are kept
+    as-is (an explicit keyword hit is a strong relevance signal).
+    """
     rows = conn.execute(
         "SELECT id, embedding FROM model_references "
         "WHERE owner_id = ? AND deleted_at IS NULL AND embedding IS NOT NULL "
         "ORDER BY id",
         (owner_id,),
     ).fetchall()
-    vector_ids = rank_by_query(query, [(r["id"], r["embedding"]) for r in rows], top_n)
+    vector_ids = [
+        ref_id
+        for ref_id, _score in rank_by_query(
+            query, [(r["id"], r["embedding"]) for r in rows], top_n
+        )
+    ]
     keyword_ids = _fts_candidates(conn, owner_id, query, top_n)
     scores: dict[int, float] = {}
     for rank, ref_id in enumerate(vector_ids):
@@ -291,31 +301,77 @@ def load_reference_context(
     ids: list[int],
     max_chars: int = MAX_CONTEXT_CHARS,
     per_item: int = MAX_ITEM_CHARS,
-) -> tuple[str, list[int]]:
-    """Verify ownership and build the system-prompt block from selected IDs."""
+    include_intro: bool = True,
+) -> tuple[str, list[int], list[dict[str, Any]]]:
+    """Verify ownership and build the system-prompt block from selected IDs.
+
+    Returns ``(prompt, used_ids, details)`` — ``details`` carries each used
+    reference's source (title / language / source notebook / cell index) so
+    the UI can label recalled content with its origin. ``include_intro=False``
+    returns the bare reference blocks (used by the Agentic search tool).
+    """
     if not ids:
-        return "", []
+        return "", [], []
     wanted = list(dict.fromkeys(int(i) for i in ids if int(i) > 0))[:20]
     placeholders = ",".join("?" for _ in wanted)
     rows = conn.execute(
-        f"SELECT * FROM model_references WHERE id IN ({placeholders}) "
-        "AND owner_id = ? AND deleted_at IS NULL",
+        f"SELECT r.*, n.name AS source_notebook_name "
+        f"FROM model_references r "
+        f"LEFT JOIN analysis_notebooks n ON n.id = r.source_notebook_id "
+        f"WHERE r.id IN ({placeholders}) "
+        f"AND r.owner_id = ? AND r.deleted_at IS NULL",
         (*wanted, owner_id),
     ).fetchall()
     by_id = {row["id"]: row for row in rows}
+
+    def _cell_label(row: Any) -> str:
+        """「第 N 个单元」label resolved from the source notebook's cells JSON."""
+        if not row["source_notebook_id"] or not row["source_cell_id"]:
+            return ""
+        notebook = conn.execute(
+            "SELECT cells FROM analysis_notebooks WHERE id = ?",
+            (row["source_notebook_id"],),
+        ).fetchone()
+        if notebook is None:
+            return ""
+        try:
+            cells = json.loads(notebook["cells"] or "[]")
+        except (ValueError, TypeError):
+            return ""
+        if not isinstance(cells, list):
+            return ""
+        for index, cell in enumerate(cells):
+            if isinstance(cell, dict) and cell.get("id") == row["source_cell_id"]:
+                return f"第 {index + 1} 个单元"
+        return ""
+
     blocks: list[str] = []
     used: list[int] = []
+    details: list[dict[str, Any]] = []
     total = 0
     for ref_id in wanted:
         row = by_id.get(ref_id)
         if row is None:
             continue
         lang = "SQL" if row["language"] == "sql" else ("Python" if row["language"] == "python" else row["language"])
+        cell_label = _cell_label(row)
+        source_label = (
+            f"来源笔记「{row['source_notebook_name']}」{cell_label}"
+            if row["source_notebook_name"] or cell_label
+            else ""
+        )
         header = f"### [参考 {ref_id}] {row['title']}（{lang}）"
+        if source_label:
+            header += f" —— {source_label}"
         fence = "sql" if row["language"] == "sql" else ("python" if row["language"] == "python" else "")
         pieces = [header]
         if row["source_text"]:
-            pieces.append(f"```{fence}\n{row['source_text'][:per_item]}\n```")
+            if fence:
+                pieces.append(f"```{fence}\n{row['source_text'][:per_item]}\n```")
+            else:
+                # markdown / 文本类参考：不加代码围栏，直接以 Markdown 原文注入，
+                # 模型引用时才会以 Markdown 呈现而不是代码块。
+                pieces.append(row["source_text"][:per_item])
         if row["output_text"]:
             pieces.append(f"--- 输出 ---\n```\n{row['output_text'][:per_item]}\n```")
         block = "\n".join(pieces)
@@ -326,18 +382,38 @@ def load_reference_context(
             block = block[:remaining] + "\n…（参考内容超出上下文预算，已截断）"
         blocks.append(block)
         used.append(ref_id)
+        details.append(
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "language": row["language"],
+                "notebookName": row["source_notebook_name"] or "",
+                "notebookId": row["source_notebook_id"],
+                "cellId": row["source_cell_id"] or "",
+                "cellIndex": (
+                    int(cell_label.split()[1]) if cell_label.startswith("第 ") else None
+                ),
+            }
+        )
         total += len(block)
         if total >= max_chars:
             break
     if not blocks:
-        return "", []
+        return "", [], []
+    body = "\n\n".join(blocks)
     prompt = (
-        "\n\n## 历史参考内容（此前存入的笔记单元格）\n"
-        "以下内容来自用户历史笔记，可作为本次任务的代码写法、指标口径与表名字段参考；"
-        "请结合当前需求判断适用性，不要照搬与当前任务无关的逻辑。\n\n"
-        + "\n\n".join(blocks)
-    )
-    return prompt, used
+        (
+            "\n\n## 历史参考内容（此前存入的笔记单元格）\n"
+            "以下内容来自用户历史笔记，可作为本次任务的代码写法、指标口径与表名字段参考；"
+            "请结合当前需求判断适用性，不要照搬与当前任务无关的逻辑。\n"
+            "markdown / 文本类参考内容以 Markdown 原文直接给出：在解读或回答中引用它们时，"
+            "请直接使用其 Markdown 原文（不要包进代码围栏），并在对应内容处标注来源"
+            "（参考标题与来源笔记）。\n\n"
+        )
+        if include_intro
+        else ""
+    ) + body
+    return prompt, used, details
 
 
 def _get_owned(conn: sqlite3.Connection, ref_id: int, owner_id: int) -> sqlite3.Row:
@@ -368,6 +444,7 @@ def get_reference_meta(user: dict[str, Any] = Depends(require(VIEW_PERM))):
             "categories": [{"name": r["category"] or "未分类", "count": r["cnt"]} for r in rows],
             "embeddingAvailable": is_available(),
             "embeddingModel": EMBEDDING_MODEL_ID,
+            "embeddingUnavailableReason": availability_reason(),
             "feedbackSummary": {
                 "totalFeedback": sum(item["total"] for item in stats.values()),
                 "needsReviewCount": sum(1 for item in stats.values() if item["needsReview"]),

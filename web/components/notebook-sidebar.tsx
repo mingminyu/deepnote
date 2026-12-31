@@ -311,7 +311,12 @@ interface SidebarProps {
   onCollapseAllDirs: () => void;
   onSelectDir: (id: number) => void;
   onSelectNotebook: (id: number) => void;
-  onCreateDir: (parentId: number, name: string) => void;
+  /** 创建项目；返回是否成功（void 视为成功），供弹窗决定关闭还是保留。 */
+  onCreateDir: (
+    parentId: number,
+    name: string,
+    description: string
+  ) => Promise<boolean> | void;
   onCreateNotebook: (dirId: number, name: string) => void;
   onRenameDir: (dir: AnalysisDir, name: string) => void;
   onDeleteDir: (dir: AnalysisDir) => void;
@@ -330,7 +335,8 @@ interface SidebarProps {
   onRefreshTree: () => void;
 }
 
-type CreatingState = { kind: "dir" | "note"; parentId: number } | null;
+/** 行内新建仅用于笔记；项目新建走 Dialog（createDirOpen）。 */
+type CreatingState = { parentId: number } | null;
 type EditingState = { kind: "dir" | "note"; id: number } | null;
 
 function InlineNameInput({
@@ -415,6 +421,11 @@ export function NotebookSidebar(props: SidebarProps) {
   } = props;
   const [dropTarget, setDropTarget] = React.useState<string | null>(null);
   const [creating, setCreating] = React.useState<CreatingState>(null);
+  // 新建项目弹窗：名称、描述、提交中状态；提交失败时保留弹窗让用户改名。
+  const [createDirOpen, setCreateDirOpen] = React.useState(false);
+  const [createDirName, setCreateDirName] = React.useState("");
+  const [createDirDesc, setCreateDirDesc] = React.useState("");
+  const [createDirBusy, setCreateDirBusy] = React.useState(false);
   const [editing, setEditing] = React.useState<EditingState>(null);
   const [trashOpen, setTrashOpen] = React.useState(false);
   const [trashCount, setTrashCount] = React.useState(0);
@@ -432,13 +443,16 @@ export function NotebookSidebar(props: SidebarProps) {
   const query = search.trim().toLowerCase();
   const isSearching = query.length > 0;
 
-  /** 搜索过滤：项目名匹配 → 显示项目全部内容；笔记名匹配 → 只显示该笔记；均保留祖先链。 */
+  /** 搜索过滤：项目名 / 项目描述匹配 → 显示项目全部内容；笔记名匹配 → 只显示该笔记；均保留祖先链。 */
   const { filteredDirs, filteredNotebooks } = React.useMemo(() => {
     if (!isSearching) return { filteredDirs: dirs, filteredNotebooks: notebooks };
     const keep = new Set<number>();
     const matchedDirIds = new Set<number>();
     for (const dir of dirs) {
-      if (dir.name.toLowerCase().includes(query)) {
+      if (
+        dir.name.toLowerCase().includes(query) ||
+        dir.description.toLowerCase().includes(query)
+      ) {
         keep.add(dir.id);
         matchedDirIds.add(dir.id);
       }
@@ -545,10 +559,32 @@ export function NotebookSidebar(props: SidebarProps) {
     }
   }
 
-  function beginCreate(kind: "dir" | "note", parentId: number) {
+  function beginCreateNote(parentId: number) {
     setEditing(null);
-    setCreating({ kind, parentId });
+    setCreating({ parentId });
     if (parentId && !expandedDirs.has(parentId)) onToggleDir(parentId);
+  }
+
+  /** 新建项目：弹窗输入名称与描述（项目仅创建在根目录）。 */
+  function openCreateDir() {
+    setEditing(null);
+    setCreating(null);
+    setCreateDirName("");
+    setCreateDirDesc("");
+    setCreateDirOpen(true);
+  }
+
+  async function submitCreateDir() {
+    const name = createDirName.trim();
+    if (!name || createDirBusy) return;
+    setCreateDirBusy(true);
+    try {
+      const ok = (await onCreateDir(0, name, createDirDesc)) ?? true;
+      if (ok) setCreateDirOpen(false);
+      else setCreateDirName(name);
+    } finally {
+      setCreateDirBusy(false);
+    }
   }
 
   function startResize(event: React.MouseEvent<HTMLDivElement>) {
@@ -687,7 +723,11 @@ export function NotebookSidebar(props: SidebarProps) {
                   <span className="flex min-w-0 flex-1 items-center gap-1">
                     <span
                       className="min-w-0 flex-1 truncate"
-                      title={`${dir.name}（双击重命名）`}
+                      title={
+                        dir.description
+                          ? `${dir.name}\n${dir.description}\n（双击重命名）`
+                          : `${dir.name}（双击重命名）`
+                      }
                       onDoubleClick={(event) => {
                         event.stopPropagation();
                         setCreating(null);
@@ -732,7 +772,7 @@ export function NotebookSidebar(props: SidebarProps) {
                     <DropdownMenuContent align="end" className="text-xs">
                       {!dir.archived && (
                         <DropdownMenuItem
-                          onSelect={() => beginCreate("note", dir.id)}
+                          onSelect={() => beginCreateNote(dir.id)}
                         >
                           <FilePlus2 className="h-3.5 w-3.5" /> 新建笔记
                         </DropdownMenuItem>
@@ -784,25 +824,6 @@ export function NotebookSidebar(props: SidebarProps) {
             </div>
           );
         })}
-
-        {creating?.kind === "dir" && !archivedScope && parentId === 0 && creating.parentId === 0 && (
-          <div
-            className="flex items-center gap-1 py-1.5 text-[13px]"
-            style={{ paddingLeft: 8 + depth * 14 }}
-          >
-            <span className="h-4 w-4 shrink-0" />
-            <FolderPlus className="h-4 w-4 shrink-0 text-emerald-600" />
-            <InlineNameInput
-              initialValue=""
-              placeholder="项目名称"
-              onCommit={(name) => {
-                setCreating(null);
-                void onCreateDir(parentId, name);
-              }}
-              onCancel={() => setCreating(null)}
-            />
-          </div>
-        )}
 
         {childNotebooks.map((notebook) => {
           const key = `note-${notebook.id}`;
@@ -937,7 +958,7 @@ export function NotebookSidebar(props: SidebarProps) {
           );
         })}
 
-        {creating?.kind === "note" && !archivedScope && creating.parentId === parentId && (
+        {creating && !archivedScope && creating.parentId === parentId && (
           <div
             className="flex items-center gap-2 py-1.5 text-[13px]"
             style={{ paddingLeft: 22 + depth * 14 }}
@@ -976,7 +997,7 @@ export function NotebookSidebar(props: SidebarProps) {
           className="mt-2 h-7 w-7"
           title="新建笔记"
           onClick={() => {
-            beginCreate("note", activeDirId);
+            beginCreateNote(activeDirId);
             if (collapsed) onToggleCollapse();
           }}
         >
@@ -1026,7 +1047,7 @@ export function NotebookSidebar(props: SidebarProps) {
             size="icon"
             className="h-7 w-7"
             title="在根目录新建项目"
-            onClick={() => beginCreate("dir", 0)}
+            onClick={openCreateDir}
           >
             <FolderPlus className="h-4 w-4" />
           </Button>
@@ -1035,7 +1056,7 @@ export function NotebookSidebar(props: SidebarProps) {
             size="icon"
             className="h-7 w-7"
             title="新建笔记"
-            onClick={() => beginCreate("note", activeDirId)}
+            onClick={() => beginCreateNote(activeDirId)}
           >
             <FilePlus2 className="h-4 w-4" />
           </Button>
@@ -1299,6 +1320,80 @@ export function NotebookSidebar(props: SidebarProps) {
               {requestBusy ? "提交中…" : "提交申请"}
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {/* 新建项目弹窗：Enter 提交、Esc 关闭；提交失败（如重名）时保留弹窗与已填名称 */}
+      <Dialog
+        open={createDirOpen}
+        onOpenChange={(open) => {
+          if (!open && !createDirBusy) setCreateDirOpen(false);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>新建项目</DialogTitle>
+            <DialogDescription>
+              项目创建在根目录，用于归类笔记；创建后可在项目下新建笔记。
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitCreateDir();
+            }}
+          >
+            <div className="space-y-1.5">
+              <label htmlFor="new-dir-name" className="text-xs font-medium text-slate-600">
+                项目名称
+              </label>
+              <input
+                id="new-dir-name"
+                autoFocus
+                value={createDirName}
+                maxLength={100}
+                onChange={(event) => setCreateDirName(event.target.value)}
+                placeholder="请输入项目名称"
+                className="w-full rounded-md border border-slate-200 px-2.5 py-2 text-xs outline-none placeholder:text-slate-400 focus:border-emerald-300"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="new-dir-desc" className="text-xs font-medium text-slate-600">
+                项目描述
+                <span className="ml-1 font-normal text-slate-400">（选填）</span>
+              </label>
+              <textarea
+                id="new-dir-desc"
+                value={createDirDesc}
+                maxLength={500}
+                rows={3}
+                onChange={(event) => setCreateDirDesc(event.target.value)}
+                onKeyDown={(event) => {
+                  // 描述框内 Enter 换行；⌘/Ctrl+Enter 直接提交
+                  if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                    event.preventDefault();
+                    void submitCreateDir();
+                  }
+                }}
+                placeholder="简单说明项目用途，悬停项目名时展示"
+                className="w-full resize-none rounded-md border border-slate-200 px-2.5 py-2 text-xs leading-5 outline-none placeholder:text-slate-400 focus:border-emerald-300"
+              />
+            </div>
+            <DialogFooter className="pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={createDirBusy}
+                onClick={() => setCreateDirOpen(false)}
+              >
+                取消
+              </Button>
+              <Button type="submit" size="sm" disabled={createDirBusy || !createDirName.trim()}>
+                {createDirBusy ? "创建中…" : "创建"}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
       <TrashDialog

@@ -9,6 +9,16 @@ import { Button } from "@/components/ui/button";
 const SIDEBAR_WIDTH = "16rem";
 const SIDEBAR_WIDTH_ICON = "3.25rem";
 
+// 主侧边栏可拖拽调宽：localStorage 持久化（deepnote.app.sidebarWidth），范围 200–400px。
+const APP_SIDEBAR_STORAGE_KEY = "deepnote.app.sidebarWidth";
+const APP_SIDEBAR_MIN = 200;
+const APP_SIDEBAR_MAX = 400;
+const APP_SIDEBAR_DEFAULT = 256;
+
+function clampSidebarWidth(px: number): number {
+  return Math.min(APP_SIDEBAR_MAX, Math.max(APP_SIDEBAR_MIN, Math.round(px)));
+}
+
 type SidebarContextValue = {
   state: "expanded" | "collapsed";
   open: boolean;
@@ -17,6 +27,9 @@ type SidebarContextValue = {
   setOpenMobile: (value: boolean) => void;
   isMobile: boolean;
   toggleSidebar: () => void;
+  /** 主侧边栏当前宽度（px，展开态）；拖拽手柄调用 setSidebarWidth 调整并持久化。 */
+  sidebarWidth: number;
+  setSidebarWidth: (px: number) => void;
 };
 
 const SidebarContext = React.createContext<SidebarContextValue | null>(null);
@@ -37,6 +50,8 @@ function SidebarProvider({
   const [open, setOpen] = React.useState(defaultOpen);
   const [openMobile, setOpenMobile] = React.useState(false);
   const [isMobile, setIsMobile] = React.useState(false);
+  // 初始用默认宽度渲染（静态导出预渲染一致），挂载后再读取 localStorage 应用用户上次宽度。
+  const [sidebarWidth, setSidebarWidthState] = React.useState(APP_SIDEBAR_DEFAULT);
 
   React.useEffect(() => {
     const media = window.matchMedia("(max-width: 767px)");
@@ -44,6 +59,27 @@ function SidebarProvider({
     update();
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
+  }, []);
+
+  // 应用上次保存的宽度（超范围时收敛到合法区间）。
+  React.useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(APP_SIDEBAR_STORAGE_KEY);
+      const parsed = raw ? Number(raw) : NaN;
+      if (Number.isFinite(parsed)) setSidebarWidthState(clampSidebarWidth(parsed));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const setSidebarWidth = React.useCallback((px: number) => {
+    const next = clampSidebarWidth(px);
+    setSidebarWidthState(next);
+    try {
+      window.localStorage.setItem(APP_SIDEBAR_STORAGE_KEY, String(next));
+    } catch {
+      // ignore quota / privacy errors
+    }
   }, []);
 
   const toggleSidebar = React.useCallback(() => {
@@ -61,6 +97,8 @@ function SidebarProvider({
         setOpenMobile,
         isMobile,
         toggleSidebar,
+        sidebarWidth,
+        setSidebarWidth,
       }}
     >
       <div
@@ -69,7 +107,7 @@ function SidebarProvider({
         className={cn("group/sidebar-wrapper flex h-svh w-full overflow-hidden", className)}
         style={
           {
-            "--sidebar-width": SIDEBAR_WIDTH,
+            "--sidebar-width": `${sidebarWidth}px`,
             "--sidebar-width-icon": SIDEBAR_WIDTH_ICON,
             ...style,
           } as React.CSSProperties
@@ -91,15 +129,44 @@ function Sidebar({
   collapsible?: "offcanvas" | "icon" | "none";
 }) {
   void _collapsible;
-  const { state, openMobile, setOpenMobile, isMobile } = useSidebar();
+  const { state, openMobile, setOpenMobile, isMobile, setSidebarWidth } = useSidebar();
+  const asideRef = React.useRef<HTMLElement | null>(null);
+  // 拖拽期间关闭 width 过渡（否则 200ms 缓动会让手柄拖动迟滞）。
+  const [resizing, setResizing] = React.useState(false);
+
+  /** 右缘手柄拖拽：以按下时侧栏实际宽度为基准，水平位移换算新宽度并持久化。 */
+  function startResize(event: React.MouseEvent) {
+    if (isMobile) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth =
+      asideRef.current?.getBoundingClientRect().width ?? APP_SIDEBAR_DEFAULT;
+    setResizing(true);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    const onMove = (moveEvent: MouseEvent) => {
+      setSidebarWidth(startWidth + moveEvent.clientX - startX);
+    };
+    const onUp = () => {
+      setResizing(false);
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  }
 
   const aside = (
     <aside
+      ref={asideRef}
       data-slot="sidebar"
       data-sidebar="sidebar"
       data-collapsible={state === "collapsed" ? "icon" : undefined}
       className={cn(
-        "group/sidebar-wrapper flex shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground transition-[width] duration-200 ease-linear",
+        "group/sidebar-wrapper relative flex shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground",
+        !resizing && "transition-[width] duration-200 ease-linear",
         isMobile
           ? "fixed inset-y-0 left-0 z-50 w-[var(--sidebar-width)] shadow-xl"
           : state === "collapsed"
@@ -110,6 +177,17 @@ function Sidebar({
       {...props}
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
+      {/* 右缘拖拽手柄：仅桌面展开态显示；悬停 / 拖拽中高亮为 6px 翡翠条 */}
+      {!isMobile && state === "expanded" && (
+        <div
+          data-sidebar="resize-handle"
+          onMouseDown={startResize}
+          title="拖拽调整宽度"
+          className={`absolute inset-y-0 right-0 z-20 w-1.5 cursor-col-resize select-none transition-colors hover:bg-emerald-300/60 ${
+            resizing ? "bg-emerald-300/60" : ""
+          }`}
+        />
+      )}
     </aside>
   );
 

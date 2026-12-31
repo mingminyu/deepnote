@@ -1,0 +1,19 @@
+# 本地向量召回（AI模型 → 参考内容）的可选依赖。
+#
+# 不随主 requirements.txt 安装：缺失时参考内容自动降级为关键词召回（不影响其他功能）。
+# 需要启用向量召回时，用与后端 venv 相同的 Python 版本安装本文件：
+#   backend\.venv\Scripts\python.exe -m pip install -r backend/requirements-vector.txt
+# 注意：
+#   - wheel 需与 venv 的 Python 版本匹配（如 Python 3.14 需要较新的
+#     onnxruntime / tokenizers 版本；若镜像源没有 cp314 wheel，请改用
+#     Python 3.11–3.13 创建 backend/.venv）。
+#   - numpy 会被 onnxruntime 依赖自动带入，显式列出以保证版本可控。
+#   - tokenizers 必须锁在 1.0 以下：tokenizers 1.x 重构为纯序列化库，
+#     移除了 encode_batch / enable_truncation 等编码 API，安装 1.x 会导致
+#     向量静默失效（仍在白名单内但 embed() 返回空）。wheel 为 cp311-abi3，
+#     兼容 Python 3.11–3.14。
+#   - 安装后重启后端服务；已有参考内容会在下次编辑保存时补算向量，
+#     或执行一次性回填（见 docs/内网环境部署.md「启用向量召回」一节）。
+onnxruntime>=1.19
+tokenizers>=0.20,<1.0
+numpy>=1.26

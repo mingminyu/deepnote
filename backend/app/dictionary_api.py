@@ -7,20 +7,24 @@ is controlled by action:dataDictionary:* permissions.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
-from .api import load_visible_data_source, require
+from .api import current_user, load_visible_data_source, require
 from .db import connect, now_iso
 from .execution import describe_table, show_partitions
 from .schemas import (
     DictionaryCategoryInput,
+    DictionaryCategoryReorder,
     DictionaryCategoryUpdate,
     DictionaryCommentInput,
+    DictionaryDatabaseConfigUpdate,
     DictionaryFieldInput,
     DictionaryFieldPatch,
+    DictionaryTableImport,
     DictionaryTableInput,
     DictionaryTablePatch,
     DescribeTableRequest,
@@ -30,6 +34,9 @@ from .schemas import (
 
 router = APIRouter()
 DICTIONARY_MENU = "menu:workspace.dictionary"
+# Unquoted Hive / Impala identifier: word characters only. Hive allows names
+# that start with a digit (e.g. 360_byout_of_income_rights), so no leading-letter rule.
+IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 TABLE_SELECT = """
 SELECT t.*, u.name AS owner_name,
@@ -295,6 +302,41 @@ def create_dictionary_category(
         }
 
 
+@router.put("/data-dictionary/categories/reorder")
+def reorder_dictionary_categories(
+    body: DictionaryCategoryReorder,
+    user: dict[str, Any] = Depends(require("action:dataDictionary:edit")),
+) -> list[dict[str, Any]]:
+    """Persist a drag-and-drop category order (full replacement by ids)."""
+    del user
+    ids = [int(i) for i in dict.fromkeys(body.ids) if int(i) > 0]
+    if not ids:
+        raise HTTPException(status_code=400, detail="排序 ID 列表不能为空")
+    with connect() as conn:
+        known = {
+            row["id"]
+            for row in conn.execute("SELECT id FROM data_dictionary_categories").fetchall()
+        }
+        missing = [i for i in ids if i not in known]
+        if missing:
+            raise HTTPException(
+                status_code=409,
+                detail="分类列表已发生变化，请刷新弹窗后重新排序",
+            )
+        for index, category_id in enumerate(ids):
+            conn.execute(
+                "UPDATE data_dictionary_categories SET sort_order = ? WHERE id = ?",
+                (index, category_id),
+            )
+        return [
+            {"id": row["id"], "name": row["name"], "sortOrder": row["sort_order"]}
+            for row in conn.execute(
+                "SELECT id, name, sort_order FROM data_dictionary_categories "
+                "ORDER BY sort_order, id"
+            ).fetchall()
+        ]
+
+
 @router.put("/data-dictionary/categories/{category_id}")
 def update_dictionary_category(
     category_id: int,
@@ -455,6 +497,326 @@ def refresh_dictionary_partitions(
     if result.get("countError"):
         refreshed["countError"] = result["countError"]
     return refreshed
+
+
+@router.post("/data-dictionary/tables/{table_id}/fetch-info")
+def fetch_dictionary_table_info(
+    table_id: int,
+    body: RefreshPartitionsRequest,
+    user: dict[str, Any] = Depends(require("action:dataDictionary:edit")),
+) -> dict[str, Any]:
+    """Re-read a saved table from the warehouse and persist everything.
+
+    Runs DESCRIBE + SHOW PARTITIONS in one call (used by the list's
+    「获取表信息」 action). Fields are merged by name so locally maintained
+    attributes (primary key, nullable, related flag, remark, default value)
+    survive the refresh; the column type follows the warehouse and the comment
+    is taken from the warehouse only when it is non-empty. Columns dropped
+    from the warehouse are removed; new columns are appended with defaults.
+    Table comment / owner are only filled when currently empty (they are
+    usually business-curated, unlike the technical owner the warehouse reports).
+    """
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT database_name, table_name FROM data_dictionary_tables WHERE id = ?",
+            (table_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="数据字典表不存在")
+        data_source = load_visible_data_source(conn, user, body.data_source_id)
+        existing_fields = conn.execute(
+            "SELECT * FROM data_dictionary_fields WHERE table_id = ? ORDER BY sort_order, id",
+            (table_id,),
+        ).fetchall()
+        local_by_name = {item["field_name"].lower(): item for item in existing_fields}
+
+    described = describe_table(data_source, row["database_name"], row["table_name"])
+    if not described.get("ok"):
+        raise HTTPException(status_code=400, detail=described.get("error") or "DESCRIBE 失败")
+    partition_info = show_partitions(data_source, row["database_name"], row["table_name"])
+    if not partition_info.get("ok"):
+        raise HTTPException(
+            status_code=400, detail=partition_info.get("error") or "SHOW PARTITIONS 失败"
+        )
+
+    merged: list[dict[str, Any]] = []
+    for field in described["fields"]:
+        if field.get("is_partition"):
+            continue
+        name = str(field["field_name"]).strip()
+        if not name:
+            continue
+        local = local_by_name.get(name.lower())
+        comment = str(field.get("description") or "").strip()
+        merged.append(
+            {
+                "field_name": name,
+                "field_type": str(field.get("field_type") or "").strip(),
+                "is_primary_key": local["is_primary_key"] if local else 0,
+                "is_nullable": local["is_nullable"] if local else 1,
+                "default_value": local["default_value"] if local else "",
+                "description": comment or (local["description"] if local else ""),
+                "is_related": local["is_related"] if local else 0,
+                "remark": local["remark"] if local else "",
+            }
+        )
+
+    with connect() as conn:
+        current = conn.execute(
+            "SELECT description, table_owner FROM data_dictionary_tables WHERE id = ?",
+            (table_id,),
+        ).fetchone()
+        if current is None:
+            raise HTTPException(status_code=404, detail="数据字典表不存在")
+        # Table comment / owner are often business-curated (e.g. 属主 = 「信贷组」),
+        # while the warehouse reports a technical account: only fill when empty.
+        # 例外（2026-12-30）：旧版 DDL 提取 BUG 会把「第一个字段的注释」存成表说明——
+        # 当存量描述恰好等于某个字段注释且与数仓表注释不一致时，判定为 BUG 残留并覆盖。
+        curated_description = current["description"] or ""
+        warehouse_description = (described.get("description") or "").strip()
+        field_comments = {item["description"] for item in merged if item["description"]}
+        if (
+            curated_description
+            and curated_description in field_comments
+            and curated_description != warehouse_description
+        ):
+            curated_description = warehouse_description
+        conn.execute(
+            "UPDATE data_dictionary_tables SET description = ?, table_owner = ?, "
+            "is_partition = ?, partition_count = ?, latest_partition = ?, "
+            "earliest_partition = ?, default_data_source_id = ?, updated_at = ? "
+            "WHERE id = ?",
+            (
+                curated_description,
+                current["table_owner"] or described.get("owner") or "",
+                int(partition_info["isPartition"]),
+                partition_info["partitionCount"],
+                partition_info["latestPartition"],
+                partition_info["earliestPartition"],
+                body.data_source_id,
+                now_iso(),
+                table_id,
+            ),
+        )
+        _replace_fields(conn, table_id, merged)
+        conn.execute(
+            "DELETE FROM data_dictionary_partitions WHERE table_id = ?", (table_id,)
+        )
+        for index, item in enumerate(partition_info["partitions"]):
+            conn.execute(
+                "INSERT INTO data_dictionary_partitions "
+                "(table_id, partition_name, row_count, sort_order) VALUES (?, ?, ?, ?)",
+                (table_id, item["name"], item["rowCount"], index),
+            )
+        result = _load_table(conn, table_id, user["id"])
+    if result is None:
+        raise HTTPException(status_code=404, detail="数据字典表不存在")
+    if partition_info.get("countError"):
+        result["countError"] = partition_info["countError"]
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Dictionary database allow-list (for the SQL-cell "添加到数据字典" shortcut)
+# --------------------------------------------------------------------------- #
+def _configured_databases(conn: sqlite3.Connection) -> list[str]:
+    return [
+        row["name"]
+        for row in conn.execute(
+            "SELECT name FROM data_dictionary_databases ORDER BY sort_order, id"
+        ).fetchall()
+    ]
+
+
+@router.get("/data-dictionary/databases/config")
+def get_dictionary_database_config(
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    """Login-only read: the SQL cell needs the list to decide whether the
+    right-click item applies, regardless of dictionary permissions."""
+    with connect() as conn:
+        return {"databases": _configured_databases(conn)}
+
+
+@router.put("/data-dictionary/databases/config")
+def update_dictionary_database_config(
+    body: DictionaryDatabaseConfigUpdate,
+    user: dict[str, Any] = Depends(require("action:dataDictionary:edit")),
+) -> dict[str, Any]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in body.databases:
+        name = raw.strip().strip("`").lower()
+        if not name:
+            continue
+        if not IDENTIFIER_RE.match(name):
+            raise HTTPException(status_code=400, detail=f"库名不合法：{raw.strip()}")
+        if name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    ts = now_iso()
+    with connect() as conn:
+        conn.execute("DELETE FROM data_dictionary_databases")
+        conn.executemany(
+            "INSERT INTO data_dictionary_databases (name, sort_order, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            [(name, index, ts, ts) for index, name in enumerate(names)],
+        )
+    return {"databases": names}
+
+
+@router.get("/data-dictionary/completion")
+def dictionary_completion_metadata(
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    """Lightweight table/field metadata index for SQL auto-completion.
+
+    Login-only (the SQL cell is available regardless of dictionary menu
+    permissions; completion just degrades gracefully when the dictionary is
+    empty). Returns every dictionary table with its fields so the editor can
+    suggest 库.表 / table / column names in one payload.
+    """
+    with connect() as conn:
+        table_rows = conn.execute(
+            "SELECT id, database_name, table_name, category, description, "
+            "is_partition, partition_count "
+            "FROM data_dictionary_tables ORDER BY database_name, table_name"
+        ).fetchall()
+        field_rows = conn.execute(
+            "SELECT table_id, field_name, field_type, description "
+            "FROM data_dictionary_fields ORDER BY sort_order, id"
+        ).fetchall()
+
+    fields_by_table: dict[int, list[dict[str, str]]] = {}
+    for field in field_rows:
+        fields_by_table.setdefault(field["table_id"], []).append(
+            {
+                "name": field["field_name"],
+                "type": field["field_type"],
+                "comment": field["description"],
+            }
+        )
+    return {
+        "tables": [
+            {
+                "database": row["database_name"],
+                "table": row["table_name"],
+                "qualified": f"{row['database_name']}.{row['table_name']}",
+                "category": row["category"],
+                "description": row["description"],
+                "isPartition": bool(row["is_partition"]),
+                "partitionCount": row["partition_count"],
+                "fields": fields_by_table.get(row["id"], []),
+            }
+            for row in table_rows
+        ]
+    }
+
+
+@router.post("/data-dictionary/tables/import", status_code=status.HTTP_201_CREATED)
+def import_dictionary_table(
+    body: DictionaryTableImport,
+    user: dict[str, Any] = Depends(require("action:dataDictionary:create")),
+) -> dict[str, Any]:
+    """Import a warehouse table into the dictionary in one call.
+
+    Runs DESCRIBE + SHOW PARTITIONS on the warehouse, then creates the entry
+    with fields / partitions / table comment / owner taken from the warehouse.
+    Only databases on the configured allow-list can be imported this way (the
+    SQL-cell shortcut is offered for those databases only).
+    """
+    database_name = body.database_name.strip().strip("`")
+    table_name = body.table_name.strip().strip("`")
+    if not database_name or not table_name:
+        raise HTTPException(status_code=400, detail="库名与表名不能为空")
+    for value in (database_name, table_name):
+        if not IDENTIFIER_RE.match(value):
+            raise HTTPException(status_code=400, detail=f"非法标识符：{value}")
+    with connect() as conn:
+        allowed = {name.lower() for name in _configured_databases(conn)}
+        if database_name.lower() not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"库 {database_name} 未配置为数据字典可导入库，请先在数据字典「字典库配置」中添加",
+            )
+        exists = conn.execute(
+            "SELECT 1 FROM data_dictionary_tables WHERE database_name = ? AND table_name = ?",
+            (database_name, table_name),
+        ).fetchone()
+        if exists:
+            raise HTTPException(
+                status_code=409, detail=f"库表 {database_name}.{table_name} 已存在于数据字典"
+            )
+        data_source = load_visible_data_source(conn, user, body.data_source_id)
+
+    described = describe_table(data_source, database_name, table_name)
+    if not described.get("ok"):
+        raise HTTPException(status_code=400, detail=described.get("error") or "DESCRIBE 失败")
+    partition_info = show_partitions(data_source, database_name, table_name)
+    if not partition_info.get("ok"):
+        raise HTTPException(
+            status_code=400, detail=partition_info.get("error") or "SHOW PARTITIONS 失败"
+        )
+
+    fields = [
+        {
+            "field_name": str(field["field_name"]).strip(),
+            "field_type": str(field.get("field_type") or "").strip(),
+            "is_primary_key": 0,
+            "is_nullable": 1,
+            "default_value": "",
+            "description": str(field.get("description") or "").strip(),
+            "is_related": 0,
+            "remark": "",
+        }
+        for field in described["fields"]
+        if not field.get("is_partition") and str(field["field_name"]).strip()
+    ]
+    if not fields:
+        raise HTTPException(status_code=400, detail="DESCRIBE 未返回任何字段")
+
+    ts = now_iso()
+    with connect() as conn:
+        try:
+            cursor = conn.execute(
+                "INSERT INTO data_dictionary_tables "
+                "(database_name, table_name, category, table_owner, description, "
+                "is_partition, partition_count, latest_partition, earliest_partition, "
+                "default_data_source_id, is_deprecated, owner_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                (
+                    database_name,
+                    table_name,
+                    body.category.strip(),
+                    str(described.get("owner") or "").strip(),
+                    str(described.get("description") or "").strip(),
+                    int(partition_info["isPartition"]),
+                    partition_info["partitionCount"],
+                    partition_info["latestPartition"],
+                    partition_info["earliestPartition"],
+                    body.data_source_id,
+                    user["id"],
+                    ts,
+                    ts,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(
+                status_code=409, detail=f"库表 {database_name}.{table_name} 已存在于数据字典"
+            )
+        table_id = int(cursor.lastrowid)
+        _replace_fields(conn, table_id, fields)
+        for index, item in enumerate(partition_info["partitions"]):
+            conn.execute(
+                "INSERT INTO data_dictionary_partitions "
+                "(table_id, partition_name, row_count, sort_order) VALUES (?, ?, ?, ?)",
+                (table_id, item["name"], item["rowCount"], index),
+            )
+        result = _load_table(conn, table_id, user["id"])  # type: ignore[return-value]
+    if partition_info.get("countError"):
+        result["countError"] = partition_info["countError"]
+    return result
 
 
 @router.get("/data-dictionary/tables/{table_id}/comments")

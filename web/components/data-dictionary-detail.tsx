@@ -284,6 +284,12 @@ export function DataDictionaryDetail() {
   const [refreshSourceId, setRefreshSourceId] = React.useState("");
   const [refreshOpen, setRefreshOpen] = React.useState(false);
   const [editOpen, setEditOpen] = React.useState(false);
+  // 受控页签：非分区表不提供「分区信息」页签，若当前停在该页签（如编辑后变为非分区）自动回到字段信息。
+  const [activeTab, setActiveTab] = React.useState<"fields" | "partitions" | "comments">("fields");
+
+  React.useEffect(() => {
+    if (table && !table.isPartition && activeTab === "partitions") setActiveTab("fields");
+  }, [table, activeTab]);
 
   React.useEffect(() => {
     getSqlDataSources()
@@ -551,9 +557,12 @@ export function DataDictionaryDetail() {
               />
               {table.isFavorite ? "已收藏" : "收藏"}
             </Button>
-            <Button variant="outline" size="sm" onClick={openRefresh}>
-              <RefreshCw className="h-4 w-4" /> 刷新分区
-            </Button>
+            {/* 仅分区表提供「刷新分区」；非分区表的分区信息由「编辑库表」里的获取动作同步 */}
+            {table.isPartition && (
+              <Button variant="outline" size="sm" onClick={openRefresh}>
+                <RefreshCw className="h-4 w-4" /> 刷新分区
+              </Button>
+            )}
             {canEdit && (
               <Button variant="outline" size="sm" onClick={() => setEditOpen(true)}>
                 <Pencil className="h-4 w-4" /> 编辑库表
@@ -616,12 +625,13 @@ export function DataDictionaryDetail() {
             </div>
           </div>
 
-          <Tabs defaultValue="fields">
+          <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as typeof activeTab)}>
             <TabsList>
               <TabsTrigger value="fields">字段信息 ({fields.length})</TabsTrigger>
-              <TabsTrigger value="partitions">
-                分区信息 ({table.isPartition ? table.partitionCount : 0})
-              </TabsTrigger>
+              {/* 仅分区表提供「分区信息」页签 */}
+              {table.isPartition && (
+                <TabsTrigger value="partitions">分区信息 ({table.partitionCount})</TabsTrigger>
+              )}
               <TabsTrigger value="comments">
                 <MessageSquare className="mr-1.5 h-3.5 w-3.5" /> 评论 ({comments.length})
               </TabsTrigger>
@@ -629,11 +639,6 @@ export function DataDictionaryDetail() {
 
             <TabsContent value="fields">
               <div className="rounded-xl border bg-card shadow-sm">
-                <div className="border-b px-4 py-3">
-                  <span className="text-xs text-muted-foreground">
-                    共 {fields.length} 个字段 · 第 {currentFieldPage}/{fieldPageCount} 页
-                  </span>
-                </div>
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -722,32 +727,38 @@ export function DataDictionaryDetail() {
                     </Select>
                     条
                   </div>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      className="h-7 w-7"
-                      disabled={currentFieldPage <= 1}
-                      title="上一页"
-                      onClick={() => setFieldPage((p) => Math.max(1, p - 1))}
-                    >
-                      <ChevronLeft className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      className="h-7 w-7"
-                      disabled={currentFieldPage >= fieldPageCount}
-                      title="下一页"
-                      onClick={() => setFieldPage((p) => Math.min(fieldPageCount, p + 1))}
-                    >
-                      <ChevronRight className="h-3.5 w-3.5" />
-                    </Button>
+                  <div className="flex items-center gap-3">
+                    <span className="text-xs text-muted-foreground">
+                      共 {fields.length} 个字段 · 第 {currentFieldPage}/{fieldPageCount} 页
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        className="h-7 w-7"
+                        disabled={currentFieldPage <= 1}
+                        title="上一页"
+                        onClick={() => setFieldPage((p) => Math.max(1, p - 1))}
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        className="h-7 w-7"
+                        disabled={currentFieldPage >= fieldPageCount}
+                        title="下一页"
+                        onClick={() => setFieldPage((p) => Math.min(fieldPageCount, p + 1))}
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
                   </div>
                 </div>
               </div>
             </TabsContent>
 
+            {table.isPartition && (
             <TabsContent value="partitions">
               <div className="rounded-xl border bg-card shadow-sm">
                 <Table>
@@ -831,6 +842,7 @@ export function DataDictionaryDetail() {
                 </div>
               </div>
             </TabsContent>
+            )}
 
             <TabsContent value="comments">
               <div className="space-y-4">

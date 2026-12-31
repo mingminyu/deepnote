@@ -587,19 +587,40 @@ def _sql_value(value: Any) -> Any:
     return str(value)
 
 
-def _has_sql_limit(statement: str) -> bool:
-    """Detect an explicit LIMIT outside comments and string literals."""
+def _clean_sql_for_check(statement: str) -> str:
+    """Strip comments and string literals for keyword-level checks."""
     cleaned = re.sub(r"--[^\n]*", " ", statement)
     cleaned = re.sub(r"/\*.*?\*/", " ", cleaned, flags=re.DOTALL)
     cleaned = re.sub(r"'(?:''|[^'])*'", "''", cleaned)
-    return bool(_SQL_LIMIT_RE.search(cleaned))
+    return cleaned
+
+
+def _has_sql_limit(statement: str) -> bool:
+    """Detect an explicit LIMIT outside comments and string literals."""
+    return bool(_SQL_LIMIT_RE.search(_clean_sql_for_check(statement)))
+
+
+def _is_query_statement(statement: str) -> bool:
+    """True for SELECT / WITH (CTE) queries — the only statements that
+    support EXPLAIN preflight and the auto LIMIT guard in Impala / Hive.
+
+    SHOW / DESCRIBE / USE / SET 等元数据语句两者都不支持（EXPLAIN 直接报错、
+    LIMIT 非法），须原样执行。
+    """
+    cleaned = _clean_sql_for_check(statement)
+    return bool(re.match(r"\s*(?:select|with)\b", cleaned, re.IGNORECASE))
 
 
 def _prepare_sql(statement: str, unlimited_rows: bool) -> tuple[str, int | None]:
     """Return the SQL to run and the auto-applied LIMIT (if any)."""
     text = statement.strip().rstrip(";").rstrip()
-    if not unlimited_rows and not _has_sql_limit(text):
+    if (
+        _is_query_statement(text)
+        and not unlimited_rows
+        and not _has_sql_limit(text)
+    ):
         # 换行追加，避免原语句末尾的 -- 行注释把 LIMIT 吞掉。
+        # 仅 SELECT / WITH 查询追加；SHOW / DESCRIBE 等语句不支持 LIMIT，原样执行。
         return f"{text}\nLIMIT {_SQL_DEFAULT_LIMIT}", _SQL_DEFAULT_LIMIT
     return text, None
 
@@ -650,6 +671,85 @@ def impala_connect_params(ds_row: Any) -> dict[str, Any]:
     if extra.get("kerberos_service_name"):
         params["kerberos_service_name"] = extra["kerberos_service_name"]
     return params
+
+
+def _extract_table_comment_from_ddl(ddl: str) -> str:
+    """Extract the table-level COMMENT from a SHOW CREATE TABLE DDL.
+
+    DDL shapes to handle（Impala / Hive 一致）::
+
+        CREATE TABLE db.t (cols ... COMMENT '字段注释')
+        PARTITIONED BY (part_col STRING COMMENT '分区注释')
+        COMMENT '表注释'
+        STORED AS ... LOCATION ...
+
+    So naive `)\\s*COMMENT '...'` matching grabs the first **field / partition
+    column** comment instead of the table one. Correct approach: locate the
+    column list's closing parenthesis, then take the FIRST ``COMMENT '...'``
+    clause that appears at parenthesis depth 0 in the remainder (partition
+    columns live at depth 1 and are skipped; a table without a COMMENT yields
+    "").
+    """
+    if not ddl:
+        return ""
+    match = re.search(
+        r"CREATE\s+(?:EXTERNAL\s+)?TABLE\s+\S+\s*\(", ddl, re.IGNORECASE
+    )
+    if not match:
+        return ""
+    index = match.end() - 1  # positioned at the column-list "("
+    depth = 0
+    in_string = False
+    end = -1
+    while index < len(ddl):
+        char = ddl[index]
+        if in_string:
+            if char == "'":
+                if index + 1 < len(ddl) and ddl[index + 1] == "'":
+                    index += 1  # escaped '' inside the string
+                else:
+                    in_string = False
+        elif char == "'":
+            in_string = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                end = index
+                break
+        index += 1
+    if end < 0:
+        return ""
+    tail = ddl[end + 1 :]
+    depth = 0
+    in_string = False
+    index = 0
+    while index < len(tail):
+        char = tail[index]
+        if in_string:
+            if char == "'":
+                if index + 1 < len(tail) and tail[index + 1] == "'":
+                    index += 1
+                else:
+                    in_string = False
+        elif char == "'":
+            in_string = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif (
+            depth == 0
+            and tail[index : index + 8].upper() == "COMMENT "
+        ):
+            comment_match = re.match(
+                r"COMMENT\s+'((?:[^']|'')*)'", tail[index:], re.IGNORECASE
+            )
+            if comment_match:
+                return comment_match.group(1).replace("''", "'").strip()
+        index += 1
+    return ""
 
 
 def describe_table(
@@ -753,6 +853,25 @@ def describe_table(
         except Exception:
             pass
 
+        # 表级注释优先取 SHOW CREATE TABLE 的 DDL：`... ) COMMENT '<注释>' ...`。
+        # DESCRIBE FORMATTED 的 comment 行布局在各引擎 / 版本间差异较大（Hive 在
+        # Table Parameters、Impala 常缺失），SHOW CREATE TABLE 的 COMMENT 子句最稳定。
+        # 注意必须定位列定义列表的收尾右括号（括号深度解析），否则 `DECIMAL(17,2)
+        # COMMENT '...'` 这类**字段注释**会被误当作表说明。
+        try:
+            cursor.execute(f"SHOW CREATE TABLE {qualified}")
+            ddl = "\n".join(
+                str(_sql_value(cell))
+                for row in cursor.fetchall()
+                for cell in row
+                if cell is not None
+            )
+            ddl_comment = _extract_table_comment_from_ddl(ddl)
+            if ddl_comment:
+                description = ddl_comment
+        except Exception:
+            pass  # SHOW CREATE TABLE 不可用时保留 DESCRIBE FORMATTED 的结果
+
         return {
             "ok": True,
             "columns": columns,
@@ -832,17 +951,69 @@ def show_partitions(
             cursor.execute(f"SHOW PARTITIONS {qualified}")
             raw_rows = cursor.fetchall()
         except Exception as exc:
+            # Impala / Hive raise on non-partitioned tables ("Table is not
+            # partitioned" / "is not a partitioned table"). That is a valid
+            # answer — report a non-partitioned table instead of failing the
+            # whole dictionary fetch (DESCRIBE results must not be discarded).
+            if re.search(r"not (?:a )?partitioned", str(exc), re.IGNORECASE):
+                return {
+                    "ok": True,
+                    "isPartition": False,
+                    "partitionCount": 0,
+                    "latestPartition": "",
+                    "earliestPartition": "",
+                    "partitions": [],
+                    "partitionColumns": [],
+                    "countError": "",
+                }
             return {"ok": False, "error": f"SHOW PARTITIONS {qualified} 失败：{exc}"}
 
-        # Preserve order from the engine (usually ascending); keep raw spec for display.
+        # Preserve engine order; keep raw spec for display. Impala appends a
+        # summary row ("Total" + summed # Rows / # Files / Size) that must not
+        # be treated as a partition — storing it also poisons partition-column
+        # detection, which made every 数据量 disappear (GROUP BY skipped).
+        column_names = [str(c[0]).lower() for c in (cursor.description or [])]
+        rows_col_index = next(
+            (i for i, name in enumerate(column_names) if "rows" in name), None
+        )
+
         specs: list[str] = []
+        engine_counts: dict[str, int | None] = {}
         for row in raw_rows:
             if not row:
                 continue
             value = _sql_value(row[0])
             spec = str(value).strip() if value is not None else ""
-            if spec and spec not in specs:
-                specs.append(spec)
+            if not spec or spec.lower().startswith("total"):
+                continue
+            if spec in specs:
+                continue
+            specs.append(spec)
+            count: int | None = None
+            if rows_col_index is not None:
+                try:
+                    count = int(_sql_value(row[rows_col_index]))
+                    if count < 0:
+                        # Impala reports -1 when partition stats are missing.
+                        count = None
+                except (TypeError, ValueError):
+                    count = None
+            engine_counts[spec] = count
+
+        # 单分区表按「非分区表」归一：单分区不具备分区语义（常见于占位分区列，
+        # 数据只落在一个分区），与 0 分区的空分区表一致处理——详情页不展示分区
+        # 信息页签与「刷新分区」，列表「分区」列显示「—」。
+        if len(specs) <= 1:
+            return {
+                "ok": True,
+                "isPartition": False,
+                "partitionCount": 0,
+                "latestPartition": "",
+                "earliestPartition": "",
+                "partitions": [],
+                "partitionColumns": [],
+                "countError": "",
+            }
 
         parsed = [_parse_partition_spec(spec) for spec in specs]
         # Partition columns = keys common to every spec, in first-spec order.
@@ -854,10 +1025,13 @@ def show_partitions(
                     partition_columns.append(key)
             partition_columns = [c for c in partition_columns if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", c)]
 
-        # Compute row counts per partition in one GROUP BY query.
-        counts: dict[tuple[str, ...], int] = {}
+        # Row counts: prefer the engine's "# Rows" column (from partition
+        # stats); fall back to one GROUP BY over the partition columns for
+        # partitions the engine could not report.
+        group_counts: dict[tuple[str, ...], int] = {}
         count_error = ""
-        if specs and partition_columns and partition_columns != ["__partition__"]:
+        pending_specs = [spec for spec in specs if engine_counts.get(spec) is None]
+        if pending_specs and partition_columns and partition_columns != ["__partition__"]:
             select_cols = ", ".join(partition_columns)
             try:
                 cursor.execute(
@@ -869,19 +1043,24 @@ def show_partitions(
                         for cell in row[:-1]
                     )
                     try:
-                        counts[values] = int(row[-1])
+                        group_counts[values] = int(row[-1])
                     except (TypeError, ValueError):
-                        counts[values] = 0
+                        group_counts[values] = 0
             except Exception as exc:
                 count_error = f"分区数据量统计失败：{exc}"
 
         partitions: list[dict[str, Any]] = []
         for spec, item in zip(specs, parsed):
-            key = tuple("" if item.get(col) is None else str(item.get(col, "")) for col in partition_columns)
+            row_count: int | None = engine_counts.get(spec)
+            if row_count is None and partition_columns:
+                key = tuple(
+                    "" if item.get(col) is None else str(item.get(col, "")) for col in partition_columns
+                )
+                row_count = group_counts.get(key)
             partitions.append(
                 {
                     "name": spec,
-                    "rowCount": counts.get(key) if partition_columns else None,
+                    "rowCount": row_count,
                 }
             )
 
@@ -961,7 +1140,10 @@ def execute_sql(
             )
             return columns, fetched
 
-        if explain:
+        # EXPLAIN 预检仅对 SELECT / WITH 查询有意义：SHOW / DESCRIBE / USE 等
+        # 元数据语句无法 EXPLAIN（Impala 直接报错），跳过预检并原样执行。
+        run_preflight = explain and _is_query_statement(prepared)
+        if run_preflight:
             preflight = prepared
             while True:
                 try:
@@ -995,7 +1177,8 @@ def execute_sql(
             "applied_limit": applied_limit,
             "elapsed_ms": elapsed_ms,
             "finished_at": _timestamp(),
-            "explain_ok": explain,
+            "explain_ok": bool(run_preflight),
+            "explain_skipped": bool(explain and not run_preflight),
             "retries": retries,
             "error": None,
         }

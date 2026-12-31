@@ -5,7 +5,10 @@ import dynamic from "next/dynamic";
 import {
   ArrowDown,
   ArrowUp,
+  Bookmark,
   BookmarkPlus,
+  Check,
+  ChevronDown,
   CircleCheck,
   CircleX,
   Copy,
@@ -14,6 +17,7 @@ import {
   GripVertical,
   Highlighter,
   Hourglass,
+  Loader2,
   MessageSquare,
   MoreHorizontal,
   Pencil,
@@ -23,9 +27,21 @@ import {
   Sparkles,
   Square,
   Tag,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
+
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { DataSourceIcon } from "@/components/data-source-icon";
@@ -46,12 +62,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  errMsg,
   getHighlightLines,
   type CellComment,
   type CellLanguage,
   type NotebookCell,
   type SqlResult,
 } from "@/lib/notebooks";
+import { submitAiFeedback } from "@/lib/ai-session";
 import type { DataSourceOption } from "@/lib/data-sources";
 import { SqlResultTable } from "@/components/sql-result-table";
 import { AnsiStreamOutput } from "@/components/ansi-stream-output";
@@ -109,6 +127,14 @@ interface CellProps {
   onAddComment: (content: string) => void;
   onUpdateComment: (commentId: string, content: string) => void;
   onDeleteComment: (commentId: string) => void;
+  /** 数据字典可导入库白名单：SQL 单元右键「添加到数据字典」仅对这些库的 `库.表` 出现。 */
+  dictionaryDatabases?: string[];
+  /** 是否具备 dataDictionary:create 权限（决定是否打开右键菜单）。 */
+  dictionaryEnabled?: boolean;
+  /** 右键「添加到数据字典」回调，参数为 `库.表`。 */
+  onAddToDictionary?: (qualifiedName: string) => void;
+  /** 双击标签重命名：跨整个笔记更新该标签（工作区实现）。 */
+  onRenameTag?: (oldName: string, newName: string) => void;
 }
 
 const DRAG_MIME = "application/x-deepnote-cell";
@@ -192,7 +218,16 @@ function countOutputLines(outputs: NotebookCell["outputs"]): number {
   return total;
 }
 
-function SqlResultView({ result, fontSize }: { result: SqlResult; fontSize: number }) {
+function SqlResultView({
+  result,
+  fontSize,
+  sql,
+}: {
+  result: SqlResult;
+  fontSize: number;
+  /** 产生结果的 SQL 文本，供结果表按数据字典匹配字段注释。 */
+  sql?: string;
+}) {
   return (
     <div className="border-t border-slate-100 bg-white px-3 py-2">
       <div
@@ -209,7 +244,14 @@ function SqlResultView({ result, fontSize }: { result: SqlResult; fontSize: numb
             </span>
             <span>时长 {formatDuration(result.elapsed_ms)}</span>
             <span>运行时间 {result.finished_at}</span>
-            <span>EXPLAIN {result.explain_ok ? "预检通过" : "未启用"}</span>
+            <span>
+              EXPLAIN{" "}
+              {result.explain_ok
+                ? "预检通过"
+                : result.explain_skipped
+                  ? "预检跳过（非 SELECT 语句）"
+                  : "未启用"}
+            </span>
             {result.retries > 0 && <span className="text-amber-600">重试 {result.retries} 次</span>}
           </>
         ) : (
@@ -233,7 +275,7 @@ function SqlResultView({ result, fontSize }: { result: SqlResult; fontSize: numb
           语句执行成功，无返回数据集
         </div>
       ) : (
-        <SqlResultTable result={result} fontSize={fontSize} />
+        <SqlResultTable result={result} fontSize={fontSize} sql={sql} />
       )}
     </div>
   );
@@ -586,6 +628,10 @@ export function NotebookCell({
   onAddComment,
   onUpdateComment,
   onDeleteComment,
+  dictionaryDatabases = [],
+  dictionaryEnabled = false,
+  onAddToDictionary,
+  onRenameTag,
 }: CellProps) {
   const [editing, setEditing] = React.useState(false);
   const [commentsOpen, setCommentsOpen] = React.useState(false);
@@ -644,7 +690,85 @@ export function NotebookCell({
     return () => document.removeEventListener("mousedown", onMouseDown);
   }, [sqlSettingsOpen]);
 
+  // 复制代码反馈：图标短暂切换为对勾，定时器在单元卸载时清理。
+  const [codeCopied, setCodeCopied] = React.useState(false);
+  const codeCopyTimerRef = React.useRef<number | null>(null);
+  React.useEffect(
+    () => () => {
+      if (codeCopyTimerRef.current) window.clearTimeout(codeCopyTimerRef.current);
+    },
+    []
+  );
+
+  /** 把本单元源码写入剪贴板；只读 / 归档状态下同样可用（仅复制，不改笔记）。 */
+  function copyCode() {
+    navigator.clipboard
+      .writeText(cell.source)
+      .then(() => {
+        setCodeCopied(true);
+        toast.success("已复制代码");
+        if (codeCopyTimerRef.current) window.clearTimeout(codeCopyTimerRef.current);
+        codeCopyTimerRef.current = window.setTimeout(() => setCodeCopied(false), 1500);
+      })
+      .catch(() => toast.error("复制失败"));
+  }
+
+  // AI 回合采纳反馈：对本轮注入的参考直接在单元格内标记（回流优化召回排序）。
+  // 反馈按 用户 + 会话轮次 记录在服务端，不写入共享的单元 JSON。
+  const aiRound = cell.aiRound ?? null;
+  const [aiFeedback, setAiFeedback] = React.useState<"adopted" | "rejected" | null>(null);
+  const [aiFeedbackBusy, setAiFeedbackBusy] = React.useState(false);
+  /** 「查看思考与决策过程」弹窗。 */
+  const [aiProcessOpen, setAiProcessOpen] = React.useState(false);
+
+  async function handleAiFeedback(value: "adopted" | "rejected") {
+    if (!aiRound || !notebookId || aiFeedback || aiFeedbackBusy) return;
+    setAiFeedbackBusy(true);
+    try {
+      await submitAiFeedback({
+        notebookId,
+        clientId: aiRound.clientId,
+        feedback: value,
+      });
+      setAiFeedback(value);
+      toast.success(
+        value === "adopted"
+          ? "已记录「采纳」，后续召回将优先推荐这类参考"
+          : "已记录「无效」，连续未采纳的参考将提示复核"
+      );
+    } catch (error) {
+      toast.error(`反馈提交失败：${errMsg(error)}`);
+    } finally {
+      setAiFeedbackBusy(false);
+    }
+  }
+
   const cellTags = cell.tags ?? [];
+
+  // 双击重命名标签：行内输入 + doneRef 防止 Enter 后 blur 重复提交。
+  const [renamingTag, setRenamingTag] = React.useState<{ old: string; draft: string } | null>(null);
+  const renameDoneRef = React.useRef(false);
+
+  function startRenameTag(tag: string) {
+    renameDoneRef.current = false;
+    setRenamingTag({ old: tag, draft: tag });
+  }
+
+  function cancelRenameTag() {
+    renameDoneRef.current = true;
+    setRenamingTag(null);
+  }
+
+  function commitRenameTag() {
+    if (renameDoneRef.current || !renamingTag) return;
+    renameDoneRef.current = true;
+    const oldName = renamingTag.old;
+    // 与 addTag 一致的清洗规则：去首尾空格与行首 #，截断 24 字。
+    const next = renamingTag.draft.trim().replace(/^#+/, "").slice(0, 24);
+    setRenamingTag(null);
+    if (!next || next === oldName) return;
+    onRenameTag?.(oldName, next);
+  }
 
   function addTag(raw: string) {
     const clean = raw.trim().replace(/^#+/, "").slice(0, 24);
@@ -773,7 +897,7 @@ export function NotebookCell({
           </button>
         </div>
 
-        {/* 悬浮工具条：运行 / 上移 / 下移 / 删除 / 更多 */}
+        {/* 悬浮工具条：运行 / AI 助手 / 复制代码 / 存入参考 / 上移 / 下移 / 删除 / 更多 */}
         <div
           className={`absolute -top-3.5 right-[3.75rem] z-30 flex h-8 items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 shadow-md [&_button_svg]:size-3.5 ${quickToolbarVisible}`}
         >
@@ -837,6 +961,26 @@ export function NotebookCell({
               fill={aiReferenced ? "#7c3aed" : undefined}
             />
           </Button>
+          {cell.language !== "media" && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className={`h-7 w-7 ${
+                codeCopied
+                  ? "bg-emerald-50 text-emerald-600 hover:bg-emerald-50 hover:text-emerald-600"
+                  : "text-slate-500 hover:bg-slate-100"
+              }`}
+              title={codeCopied ? "已复制代码" : "复制代码"}
+              aria-label="复制代码"
+              onClick={copyCode}
+            >
+              {codeCopied ? (
+                <Check className="h-3.5 w-3.5" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon"
@@ -1005,12 +1149,19 @@ export function NotebookCell({
               </SelectContent>
             </Select>
             {cell.aiGenerated && (
-              <span
-                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded-full border border-violet-200 bg-violet-50 px-1.5 text-[10px] font-medium text-violet-700"
-                title="AI 生成内容 / AI 解读"
+              /* AI 徽标即「查看思考与决策过程」入口：展示该轮检索与决策步骤 */
+              <button
+                type="button"
+                title="AI 生成的单元 — 点击查看思考与决策过程"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setAiProcessOpen(true);
+                }}
+                className="inline-flex h-5 shrink-0 cursor-pointer items-center gap-0.5 rounded-full border border-violet-200 bg-violet-50 px-1.5 text-[10px] font-medium text-violet-700 transition-colors hover:border-violet-300 hover:bg-violet-100"
               >
                 <Sparkles className="size-2.5" /> AI
-              </span>
+                <ChevronDown className="size-2.5" />
+              </button>
             )}
             <div ref={tagWrapRef} className="relative shrink-0">
               <Button
@@ -1167,23 +1318,62 @@ export function NotebookCell({
 
           {(cellTags.length > 0 || (!locked && tagOpen)) && (
             <div className="flex flex-wrap items-center gap-1 border-t border-slate-100 bg-slate-50/60 px-3 py-1.5">
-              {cellTags.map((tag) => (
-                <span
-                  key={tag}
-                  className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-700"
-                >
-                  #{tag}
-                  {!locked && (
-                    <button
-                      type="button"
-                      title={`移除标签 ${tag}`}
-                      onClick={() => removeTag(tag)}
-                    >
-                      <X className="size-2.5" />
-                    </button>
-                  )}
-                </span>
-              ))}
+              {cellTags.map((tag) =>
+                renamingTag?.old === tag ? (
+                  /* 双击重命名：行内输入框，Enter / 失焦提交，Esc 取消 */
+                  <input
+                    key={`rename-${tag}`}
+                    autoFocus
+                    value={renamingTag.draft}
+                    maxLength={24}
+                    onChange={(event) =>
+                      setRenamingTag({ old: tag, draft: event.target.value })
+                    }
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        commitRenameTag();
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        cancelRenameTag();
+                      }
+                    }}
+                    onBlur={commitRenameTag}
+                    onClick={(event) => event.stopPropagation()}
+                    onDoubleClick={(event) => event.stopPropagation()}
+                    className="h-6 w-28 rounded-full border border-emerald-400 bg-white px-2 text-[11px] text-emerald-700 outline-none"
+                  />
+                ) : (
+                  <span
+                    key={tag}
+                    className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-700"
+                    title={locked ? `#${tag}` : `#${tag}（双击重命名）`}
+                    onDoubleClick={
+                      locked
+                        ? undefined
+                        : (event) => {
+                            event.stopPropagation();
+                            startRenameTag(tag);
+                          }
+                    }
+                  >
+                    #{tag}
+                    {!locked && (
+                      <button
+                        type="button"
+                        title={`移除标签 ${tag}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          removeTag(tag);
+                        }}
+                        onDoubleClick={(event) => event.stopPropagation()}
+                      >
+                        <X className="size-2.5" />
+                      </button>
+                    )}
+                  </span>
+                )
+              )}
               {!locked && (
                 <button
                   type="button"
@@ -1249,6 +1439,10 @@ export function NotebookCell({
                   if (!locked) setEditing(true);
                   onFocus();
                 }}
+                // 仅 SQL 单元提供「添加到数据字典」右键项
+                dictionaryDatabases={cell.language === "sql" ? dictionaryDatabases : []}
+                dictionaryEnabled={cell.language === "sql" && dictionaryEnabled}
+                onAddToDictionary={onAddToDictionary}
               />
             </div>
           )}
@@ -1310,7 +1504,61 @@ export function NotebookCell({
             </CollapsibleOutput>
           )}
           {cell.language === "sql" && cell.sqlResult && (
-            <SqlResultView result={cell.sqlResult} fontSize={fontSize} />
+            <SqlResultView
+              result={cell.sqlResult}
+              fontSize={fontSize}
+              sql={cell.source}
+            />
+          )}
+
+          {/* AI 回合参考反馈条：替代原 AI 输入框内的反馈条，就地采纳 / 标记无效 */}
+          {aiRound && aiRound.references.length > 0 && (
+            <div className="mx-3 mb-2 flex flex-wrap items-center gap-1.5 rounded-md border border-violet-100 bg-violet-50/70 px-2.5 py-1 text-[11px] text-violet-700">
+              <Bookmark className="h-3 w-3 shrink-0 text-violet-500" />
+              <span className="shrink-0">本轮参考 {aiRound.references.length} 条</span>
+              <span
+                className="min-w-0 max-w-[280px] truncate text-violet-500"
+                title={aiRound.references
+                  .map((ref) => `#${ref.id} ${ref.title}`.trim())
+                  .join("、")}
+              >
+                {aiRound.references
+                  .slice(0, 3)
+                  .map((ref) => `#${ref.id} ${ref.title}`.trim())
+                  .join("、")}
+              </span>
+              {aiFeedback ? (
+                <span className="ml-auto shrink-0 rounded bg-white px-1.5 py-0.5 text-emerald-700">
+                  已反馈：{aiFeedback === "adopted" ? "采纳" : "无效"}
+                </span>
+              ) : (
+                <div className="ml-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    title="标记本轮参考有效，后续优先召回"
+                    disabled={aiFeedbackBusy}
+                    onClick={() => void handleAiFeedback("adopted")}
+                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-violet-700 transition-colors hover:bg-white"
+                  >
+                    {aiFeedbackBusy ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <ThumbsUp className="h-3 w-3" />
+                    )}
+                    采纳
+                  </button>
+                  <button
+                    type="button"
+                    title="标记本轮参考无效，连续未采纳将提示复核"
+                    disabled={aiFeedbackBusy}
+                    onClick={() => void handleAiFeedback("rejected")}
+                    className="flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-500 transition-colors hover:bg-white hover:text-rose-600"
+                  >
+                    <ThumbsDown className="h-3 w-3" /> 无效
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </div>
 
@@ -1330,6 +1578,96 @@ export function NotebookCell({
         onInsert={(language) => onInsert(index + 1, language)}
         hidden={locked}
       />
+
+      {/* 「查看思考与决策过程」弹窗：Agentic 检索步骤 + 注入参考清单 */}
+      <Dialog open={aiProcessOpen} onOpenChange={setAiProcessOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-violet-500" /> AI 思考与决策过程
+            </DialogTitle>
+            <DialogDescription>
+              本单元由 AI 生成。以下为该轮对话的参考检索与决策过程。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-80 space-y-3 overflow-y-auto pr-1 text-xs">
+            {(aiRound?.steps ?? []).length === 0 &&
+              (aiRound?.references ?? []).length === 0 && (
+                <p className="text-slate-400">本轮对话未使用历史参考，模型直接生成。</p>
+              )}
+            {(aiRound?.steps ?? []).map((step) => {
+              const tool =
+                step.tool === "search_data_dictionary"
+                  ? "search_data_dictionary"
+                  : "search_references";
+              return (
+              <div
+                key={step.step}
+                className="rounded-md border border-violet-100 bg-violet-50/50 p-2.5"
+              >
+                <div className="mb-1 flex items-center gap-1.5 font-medium text-violet-700">
+                  <span className="flex h-4 w-4 items-center justify-center rounded-full bg-violet-500 text-[10px] text-white">
+                    {step.step}
+                  </span>
+                  第 {step.step} 步 ·{" "}
+                  {tool === "search_data_dictionary"
+                    ? "数据字典检索"
+                    : "参考内容检索"}
+                </div>
+                {step.thought && (
+                  <p className="text-slate-600">
+                    <span className="font-medium text-slate-500">Thought：</span>
+                    {step.thought}
+                  </p>
+                )}
+                <p className="break-all text-slate-600">
+                  <span className="font-medium text-slate-500">Action：</span>
+                  <span className="font-mono">
+                    {tool}(query="{step.query}")
+                  </span>
+                </p>
+                <p className="text-slate-600">
+                  <span className="font-medium text-slate-500">Observation：</span>
+                  {tool === "search_data_dictionary"
+                    ? step.found.length > 0
+                      ? `匹配到 ${step.found.length} 张数据字典表（含字段结构）`
+                      : "数据字典中未找到相关表"
+                    : step.found.length > 0
+                      ? `命中 ${step.found.length} 条参考`
+                      : "未找到相关参考"}
+                </p>
+                {step.found.length > 0 && (
+                  <ul className="mt-1 space-y-0.5 pl-3 text-slate-500">
+                    {step.found.map((title, index) => (
+                      <li key={index} className="list-disc">
+                        「{title}」
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              );
+            })}
+            {(aiRound?.references ?? []).length > 0 && (
+              <div className="rounded-md border bg-slate-50 p-2.5">
+                <p className="mb-1 font-medium text-slate-600">本轮最终注入的参考</p>
+                <ul className="space-y-0.5 text-slate-600">
+                  {aiRound!.references.map((ref) => (
+                    <li key={ref.id}>
+                      #{ref.id} {ref.title}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setAiProcessOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

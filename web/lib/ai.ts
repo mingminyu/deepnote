@@ -17,6 +17,36 @@ export interface AiChatResult {
   model: string;
   /** 本轮实际注入上下文的历史参考内容 ID。 */
   usedReferences?: number[];
+  /** 注入参考的来源明细（标题 / 语言 / 来源笔记 / 单元序号），用于标注内容来源。 */
+  referenceDetails?: AiReferenceDetail[];
+  /** Agentic 检索过程（非 Agentic 轮次为空数组）。 */
+  agentSteps?: AiAgentStep[];
+}
+
+/** Agentic 检索的一步：Thought / Action（检索词）/ Observation（命中）。 */
+export interface AiAgentStep {
+  step: number;
+  /** 调用的工具：search_references（历史参考）或 search_data_dictionary（数据字典）。 */
+  tool?: string;
+  thought: string;
+  query: string;
+  /** 本次检索命中的条目（参考标题或「库.表」表名）。 */
+  found: string[];
+}
+
+/** 一条被注入上下文的参考内容的来源明细。 */
+export interface AiReferenceDetail {
+  id: number;
+  title: string;
+  language: string;
+  /** 参考内容来源笔记名（原笔记已删除时为空串）。 */
+  notebookName: string;
+  /** 来源笔记 ID，用于「内容来源」跳转到原笔记片段。 */
+  notebookId?: number | null;
+  /** 来源单元 ID，配合 notebookId 定位到具体单元。 */
+  cellId?: string;
+  /** 参考内容来源单元序号（1 起；无法定位时为 null）。 */
+  cellIndex?: number | null;
 }
 
 /**
@@ -45,6 +75,8 @@ function aiRequestBody(input: {
   model: ConfiguredModel;
   referenceIds?: number[];
   autoRecall?: boolean;
+  agenticRecall?: boolean;
+  dictionaryKnowledge?: boolean;
 }) {
   return {
     messages: input.messages,
@@ -52,6 +84,8 @@ function aiRequestBody(input: {
     language: input.language,
     referenceIds: input.referenceIds ?? [],
     autoRecall: Boolean(input.autoRecall),
+    agenticRecall: Boolean(input.agenticRecall),
+    dictionaryKnowledge: Boolean(input.dictionaryKnowledge),
     provider: {
       protocol: input.model.protocol,
       apiBaseUrl: input.model.apiBaseUrl,
@@ -70,6 +104,8 @@ export function chatWithAI(input: {
   model: ConfiguredModel;
   referenceIds?: number[];
   autoRecall?: boolean;
+  agenticRecall?: boolean;
+  dictionaryKnowledge?: boolean;
 }): Promise<AiChatResult> {
   return api<AiChatResult>("/api/ai/chat", {
     method: "POST",
@@ -78,8 +114,9 @@ export function chatWithAI(input: {
 }
 
 /**
- * 流式调用后端 AI 代理：解析 SSE 的 delta / done / error 事件，
- * 每收到一段文本立即回调 onDelta，最终返回完整结果与代码块。
+ * 流式调用后端 AI 代理：解析 SSE 的 delta / status / done / error 事件，
+ * 每收到一段文本立即回调 onDelta（Agentic 模式的检索进度走 onStatus），
+ * 最终返回完整结果与代码块。
  */
 export async function streamChatWithAI(
   input: {
@@ -89,9 +126,12 @@ export async function streamChatWithAI(
     model: ConfiguredModel;
     referenceIds?: number[];
     autoRecall?: boolean;
+    agenticRecall?: boolean;
+    dictionaryKnowledge?: boolean;
   },
   onDelta: (text: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onStatus?: (text: string) => void
 ): Promise<AiChatResult> {
   const headers = new Headers({ "Content-Type": "application/json" });
   const token = getToken();
@@ -139,6 +179,8 @@ export async function streamChatWithAI(
     if (event === "delta" && typeof payload.text === "string") {
       fullText += payload.text;
       onDelta(payload.text);
+    } else if (event === "status" && typeof payload.text === "string") {
+      onStatus?.(payload.text);
     } else if (event === "error") {
       streamError = String(payload.message ?? "模型流式返回失败");
     } else if (event === "done") {
@@ -149,6 +191,12 @@ export async function streamChatWithAI(
         model: String(payload.model ?? input.model.modelId),
         usedReferences: Array.isArray(payload.usedReferences)
           ? (payload.usedReferences as number[])
+          : [],
+        referenceDetails: Array.isArray(payload.referenceDetails)
+          ? (payload.referenceDetails as AiReferenceDetail[])
+          : [],
+        agentSteps: Array.isArray(payload.agentSteps)
+          ? (payload.agentSteps as AiAgentStep[])
           : [],
       };
     }
@@ -199,7 +247,17 @@ export async function streamChatWithAI(
 export type AiStreamEvent =
   | { type: "start" }
   | { type: "delta"; text: string }
-  | { type: "done"; reply: string; model: string }
+  | {
+      type: "done";
+      reply: string;
+      model: string;
+      /** 本轮用户消息的 clientId，供生成单元关联采纳反馈。 */
+      clientId?: string;
+      /** 本轮注入参考的来源明细，用于在生成的 Markdown 单元中标注内容来源。 */
+      referenceDetails?: AiReferenceDetail[];
+      /** Agentic 检索过程，持久化到生成单元供「查看思考与决策」弹窗展示。 */
+      agentSteps?: AiAgentStep[];
+    }
   | { type: "cancel" };
 
 /** AI 回复按代码块切分为 Markdown / Python / SQL 段落，用于直接生成对应单元。 */

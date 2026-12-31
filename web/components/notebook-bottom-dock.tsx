@@ -1,7 +1,13 @@
 "use client";
 
 import * as React from "react";
-import { Plus, SquareTerminal, X } from "lucide-react";
+import {
+  PanelBottomClose,
+  PanelBottomOpen,
+  Plus,
+  SquareTerminal,
+  X,
+} from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { API_BASE, getToken } from "@/lib/api";
@@ -46,6 +52,9 @@ interface NotebookBottomDockProps {
   onNew: () => void;
   onClose: (id: number) => void;
   onCloseAll: () => void;
+  /** 隐藏整个底部面板（AI 输入与终端一并收起；内容保持挂载，草稿与会话不丢）。 */
+  hidden: boolean;
+  onHiddenChange: (hidden: boolean) => void;
 }
 
 function terminalWsUrl(notebookId: number): string {
@@ -212,6 +221,8 @@ export function NotebookBottomDock({
   onNew,
   onClose,
   onCloseAll,
+  hidden,
+  onHiddenChange,
 }: NotebookBottomDockProps) {
   /** AI 输入与终端共用同一可拖拽高度，切换标签面板不跳动。 */
   const [height, setHeight] = React.useState(DEFAULT_DOCK_HEIGHT);
@@ -250,6 +261,20 @@ export function NotebookBottomDock({
   return (
     <div className="shrink-0 bg-white px-6 pb-3 pt-1">
       <div className={`mx-auto ${widthClass}`}>
+        {/* 隐藏后的恢复触发条：极窄占位，点击即恢复（内容保持挂载，AI 草稿与终端会话不丢） */}
+        {hidden && (
+          <button
+            type="button"
+            title="显示 AI 输入 / 终端面板"
+            aria-label="显示 AI 输入 / 终端面板"
+            onClick={() => onHiddenChange(false)}
+            className="group flex h-7 w-full items-center justify-center gap-1.5 rounded-full border border-dashed border-slate-200 bg-slate-50 text-[11px] text-slate-400 transition-colors hover:border-violet-300 hover:bg-violet-50 hover:text-violet-600"
+          >
+            <PanelBottomOpen className="h-3.5 w-3.5" />
+            <span>AI 输入 / 终端面板已隐藏，点击恢复</span>
+          </button>
+        )}
+        <div style={{ display: hidden ? "none" : undefined }}>
         {/* 顶部拖拽条：向上拖动延伸输入框 / 终端高度，双击恢复默认 */}
         <div
           role="separator"
@@ -299,6 +324,15 @@ export function NotebookBottomDock({
               }`}
             >
               <SquareTerminal className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              title="隐藏面板（AI 输入与终端）"
+              aria-label="隐藏面板"
+              onClick={() => onHiddenChange(true)}
+              className="mt-auto flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600"
+            >
+              <PanelBottomClose className="h-4 w-4" />
             </button>
           </div>
 
@@ -381,6 +415,7 @@ export function NotebookBottomDock({
           </div>
             </div>
           </div>
+        </div>
         </div>
       </div>
     </div>
